@@ -166,7 +166,7 @@ extern "C" {
     //
     // A caller computes the partial as a GGML_OP_CUSTOM node of its own and calls these from the node's function.
     // `dst` has the shape and type above, whatever its op: src[0..3] = q, k, v and the mask (F16, NULL: none),
-    // src[4] = src[5] = NULL, src[6] = the active count (I32, NULL: none). The mask view may select columns of a
+    // src[4..7] = NULL, src[8] = the active count (I32, NULL: none). The mask view may select columns of a
     // larger mask: its rows must be contiguous (nb[0] == sizeof(f16)) but its row stride may be that of the full mask.
     // With an active count, the partial is computed only when the count's first element (read at compute time) is
     // greater than active_index, e.g. the partial of chunk active_index of a number of chunks known at compute time
@@ -178,7 +178,7 @@ extern "C" {
         float          max_bias;
         float          logit_softcap;
         enum ggml_prec prec;          // as ggml_prec_set_acc sets on a flash attention node
-        int32_t        active_index;  // read only when dst->src[6] is set
+        int32_t        active_index;  // read only when dst->src[8] is set
     };
 
     // the bytes of work data ggml_cpu_flash_attn_ext_partial_compute needs with nth threads: the work size the CPU

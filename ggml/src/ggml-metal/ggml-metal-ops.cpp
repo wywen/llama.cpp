@@ -3760,7 +3760,7 @@ static void ggml_metal_op_kernel_barrier(ggml_metal_op_t ctx, ggml_metal_encoder
 // encode the kernels of `op`, a FLASH_ATTN_EXT node, into enc: the op of a graph through its op context ctx, and the
 // partial of a GGML_OP_CUSTOM node (ggml_metal_flash_attn_ext_partial_encode) with ctx NULL, so both encode the same
 // kernels. partial: store the partial of each row (the unnormalized output, S and M) instead of the normalized output,
-// computed only when op->src[6], if set, holds a count greater than active_index
+// computed only when op->src[8], if set, holds a count greater than active_index
 static void ggml_metal_flash_attn_ext_encode(
         ggml_metal_op_t ctx,
         ggml_metal_library_t lib,
@@ -3848,10 +3848,10 @@ static void ggml_metal_flash_attn_ext_encode(
 
     // a partial with an active count: every kernel below reads the count and returns at once when it is not greater
     // than the partial's index, so an inactive partial costs its launches only
-    const bool has_active = partial && op->src[6] != nullptr;
-    GGML_ASSERT(!has_active || op->src[6]->type == GGML_TYPE_I32);
+    const bool has_active = partial && op->src[8] != nullptr;
+    GGML_ASSERT(!has_active || op->src[8]->type == GGML_TYPE_I32);
 
-    ggml_metal_buffer_id bid_active = has_active ? ggml_metal_get_buffer_id(op->src[6]) : bid_src0;
+    ggml_metal_buffer_id bid_active = has_active ? ggml_metal_get_buffer_id(op->src[8]) : bid_src0;
 
     if (!has_active) {
         active_index = 0;

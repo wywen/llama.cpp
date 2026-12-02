@@ -1353,7 +1353,7 @@ bool ggml_metal_flash_attn_ext_partial_encode(
     const ggml_tensor node = ggml_metal_flash_attn_ext_partial_node(dst, params);
 
     return ggml_metal_op_flash_attn_ext_partial_encode((ggml_metal_device_t) dev->context, native_ctx, &node,
-            dst->src[6] ? params->active_index : 0);
+            dst->src[8] ? params->active_index : 0);
 }
 
 GGML_BACKEND_DL_IMPL(ggml_backend_metal_reg)

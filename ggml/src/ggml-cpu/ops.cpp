@@ -9607,7 +9607,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // an inactive partial does no work and leaves dst unwritten (see ggml-cpu.h)
     // every thread reads the same count and returns before the first barrier
-    const ggml_tensor * n_active = is_partial ? dst->src[6] : nullptr;
+    const ggml_tensor * n_active = is_partial ? dst->src[8] : nullptr;
     if (n_active && *(const int32_t *) n_active->data <= active_index) {
         return;
     }

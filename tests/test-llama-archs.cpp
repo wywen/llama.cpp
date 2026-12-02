@@ -1294,6 +1294,12 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         model->cls_out   = nullptr;
         model->cls_out_b = nullptr;
     }
+    if (gguf_ctx != nullptr && pooling == LLAMA_POOLING_TYPE_RANK) {
+        // a reranker scores with its classifier head, the embedding projections do not apply to the scores
+        model->dense_2_out_layers   = nullptr;
+        model->dense_2_out_layers_b = nullptr;
+        model->dense_3_out_layers   = nullptr;
+    }
     if (gguf_ctx != nullptr && model->arch == LLM_ARCH_GEMMA4 && model->hparams.n_embd_per_layer == 0) {
         // without per-layer embeddings (Gemma 4 12B), full attention layers have no V projection and use K as V
         for (uint32_t il = 0; il < model->hparams.n_layer(); il++) {

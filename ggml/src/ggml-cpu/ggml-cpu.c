@@ -3238,8 +3238,8 @@ void ggml_cpu_flash_attn_ext_partial_compute(
     GGML_ASSERT(wdata != NULL && wsize >= ggml_cpu_flash_attn_ext_partial_work_size(dst, nth));
 
     // a partial takes no sinks and no K/V row lists
-    GGML_ASSERT(dst->src[4] == NULL && dst->src[5] == NULL);
-    GGML_ASSERT(dst->src[6] == NULL || dst->src[6]->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->src[4] == NULL && dst->src[5] == NULL && dst->src[6] == NULL && dst->src[7] == NULL);
+    GGML_ASSERT(dst->src[8] == NULL || dst->src[8]->type == GGML_TYPE_I32);
 
     // a flash attention node of dst's sources and data, with the op parameters of `params`
     struct ggml_tensor node = *dst;
@@ -3262,7 +3262,7 @@ void ggml_cpu_flash_attn_ext_partial_compute(
         /*.use_ref    =*/ false,
     };
 
-    ggml_compute_forward_flash_attn_ext_partial(&cparams, &node, dst->src[6] ? params->active_index : 0);
+    ggml_compute_forward_flash_attn_ext_partial(&cparams, &node, dst->src[8] ? params->active_index : 0);
 }
 
 

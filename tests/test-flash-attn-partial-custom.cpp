@@ -4,7 +4,7 @@
 //     inputs on the same device
 //   - the partials are deterministic: the same bytes on every run of the graph and, on the CPU, for every thread
 //     count
-//   - with an active count (src[6] and the active index), a custom node whose count is greater than its index gives
+//   - with an active count (src[8] and the active index), a custom node whose count is greater than its index gives
 //     the bytes of the node without a count, and one whose count is not leaves its result unwritten, for every count
 //     of the same graph
 //   - CPU: ggml_cpu_flash_attn_ext_partial_work_size is the work size the CPU backend plans for the stock op
@@ -16,7 +16,7 @@
 // and unmasked partials, a chunk without valid cells, rows without valid cells, ALiBi and softcap, and a quantized
 // KV (dequantized to F16 first on Metal)
 //
-// the custom nodes are laid out as the entry points take them: src[0..3] = q, k, v, mask, src[6] = the count. A
+// the custom nodes are laid out as the entry points take them: src[0..3] = q, k, v, mask, src[8] = the count. A
 // device that does not take the stock op is skipped and reported.
 
 #include "ggml.h"
@@ -342,16 +342,16 @@ static outcome check(ggml_backend_dev_t dev, const fa_case & c, std::mt19937 & r
         s_full[i].cpu = { scale, c.max_bias, c.softcap, GGML_PREC_F32, 0 };
         s_act [i].cpu = { scale, c.max_bias, c.softcap, GGML_PREC_F32, (int32_t) i };
 
-        ggml_tensor * args_full[7] = { q, k, v, m, nullptr, nullptr, nullptr  };
-        ggml_tensor * args_act [7] = { q, k, v, m, nullptr, nullptr, n_active };
+        ggml_tensor * args_full[9] = { q, k, v, m, nullptr, nullptr, nullptr, nullptr, nullptr  };
+        ggml_tensor * args_act [9] = { q, k, v, m, nullptr, nullptr, nullptr, nullptr, n_active };
 
         // the partial of each (head, query) row: the unnormalized output, S and M
         const int64_t ne0 = c.dv + 2;
         const int64_t ne1 = q->ne[2];
         const int64_t ne2 = q->ne[1];
 
-        c_full[i] = ggml_custom_4d(ctx_custom.get(), GGML_TYPE_F32, ne0, ne1, ne2, 1, args_full, 7, fa_partial_cpu, GGML_N_TASKS_MAX, &s_full[i]);
-        c_act [i] = ggml_custom_4d(ctx_custom.get(), GGML_TYPE_F32, ne0, ne1, ne2, 1, args_act,  7, fa_partial_cpu, GGML_N_TASKS_MAX, &s_act[i]);
+        c_full[i] = ggml_custom_4d(ctx_custom.get(), GGML_TYPE_F32, ne0, ne1, ne2, 1, args_full, 9, fa_partial_cpu, GGML_N_TASKS_MAX, &s_full[i]);
+        c_act [i] = ggml_custom_4d(ctx_custom.get(), GGML_TYPE_F32, ne0, ne1, ne2, 1, args_act,  9, fa_partial_cpu, GGML_N_TASKS_MAX, &s_act[i]);
 
         // a stock node of the chunk's shapes, with a contiguous mask
         ggml_tensor * m_shape = mc ? ggml_new_tensor_4d(ctx_shape.get(), GGML_TYPE_F16, nc, c.nb, 1, 1) : nullptr;

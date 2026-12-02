@@ -200,7 +200,7 @@ GGML_BACKEND_API void ggml_backend_metal_commit_fence(ggml_backend_t backend);
 // The partial of one KV range of a chunked flash attention, laid out and defined as in ggml-cpu.h
 // (ggml_cpu_flash_attn_ext_partial_compute): a caller computes it as a GGML_OP_CUSTOM node of its own and encodes it
 // with these from the implementation it registers on a Metal device. `dst` is laid out as there, whatever its op:
-// src[0..3] = q, k, v and the mask (NULL: none), src[4] = src[5] = NULL, src[6] = the active count (I32, NULL: none),
+// src[0..3] = q, k, v and the mask (NULL: none), src[4..7] = NULL, src[8] = the active count (I32, NULL: none),
 // and dst [n_embd_v + 2, n_head, n_batch, ne3] F32. No op param of dst is read: the op parameters are passed in
 // ggml_metal_fa_partial_params.
 //
@@ -214,7 +214,7 @@ struct ggml_metal_fa_partial_params {
     float   scale;         // as in ggml_flash_attn_ext
     float   max_bias;
     float   logit_softcap;
-    int32_t active_index;  // read only when dst->src[6] is set
+    int32_t active_index;  // read only when dst->src[8] is set
 };
 
 // does dev, a Metal device, take dst? what the device answers for a flash attention node of dst's sources, with a
