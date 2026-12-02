@@ -1294,6 +1294,10 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         model->cls_out   = nullptr;
         model->cls_out_b = nullptr;
     }
+    if (gguf_ctx != nullptr && model->per_layer_tok_embd != nullptr && !ggml_needs_scale(model->per_layer_tok_embd->type)) {
+        // a per-layer token embedding table takes a scale only in a type that needs one (FP8)
+        model->per_layer_tok_embd_s = nullptr;
+    }
     if (gguf_ctx != nullptr && pooling == LLAMA_POOLING_TYPE_RANK) {
         // a reranker scores with its classifier head, the embedding projections do not apply to the scores
         model->dense_2_out_layers   = nullptr;
