@@ -15,6 +15,7 @@ struct llama_memory_cparams {
     uint32_t n_ubatch;
     uint32_t n_seq_max;
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
+    bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
 
     bool causal_attn;
     bool offload_kqv;
@@ -55,8 +56,6 @@ struct llama_cparams : llama_memory_cparams {
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
 
-    bool fused_lid;          // use fused lightning indexer
-    bool auto_flid;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
@@ -67,8 +66,10 @@ struct llama_cparams : llama_memory_cparams {
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;
+    bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
+    bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;

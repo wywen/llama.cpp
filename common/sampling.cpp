@@ -205,6 +205,13 @@ struct common_sampler * common_sampler_init(
     const llama_vocab * vocab = llama_model_get_vocab(model);
     std::vector<llama_token_data> candidates;
     candidates.reserve(llama_vocab_n_tokens(vocab));
+    if (!common_grammar_value(params.grammar).empty()) {
+        for (const auto & b : params.logit_bias) {
+            if (b.bias == -INFINITY && llama_vocab_is_eog(vocab, b.token)) {
+                throw std::invalid_argument("EOG tokens cannot be banned when a grammar is set");
+            }
+        }
+    }
     llama_sampler_chain_params lparams = llama_sampler_chain_default_params();
 
     lparams.no_perf = params.no_perf;
