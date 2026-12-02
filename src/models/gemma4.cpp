@@ -257,6 +257,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             ggml_set_input(prune_input->out_mask_swa);
             ggml_set_input(prune_input->inp_prune_ids);
             ggml_set_input(prune_input->inp_prune_keep);
+            // named so a caller that rewrites the graph can find the narrowing to the output rows, as it finds out_ids
+            ggml_set_name(prune_input->inp_prune_ids,  "prune_ids");
+            ggml_set_name(prune_input->inp_prune_keep, "prune_keep");
 
             inp_prune_ids  = prune_input->inp_prune_ids;
             inp_prune_keep = prune_input->inp_prune_keep;
