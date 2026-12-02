@@ -23,6 +23,7 @@ llama_memory_plan llama_model_memory_plan(const llama_model * model, const llama
     plan.n_seq_max   = cparams.n_seq_max;
     plan.n_ubatch    = cparams.n_ubatch;
     plan.n_rs_seq    = cparams.n_rs_seq;
+    plan.rs_replay   = cparams.rs_replay;
     plan.flash_attn  = cparams.flash_attn;
     plan.kv_unified  = cparams.kv_unified;
     plan.offload_kqv = cparams.offload_kqv;

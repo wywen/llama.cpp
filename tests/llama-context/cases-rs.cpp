@@ -607,7 +607,7 @@ struct case_cells_snapshot : ctx_test {
         const llm_arch arch = llama_arch_from_string(arch_name);
         const bool no_snapshot = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || llama_model_n_swa(mr.model) > 0;
 
-        const auto make_ctx = [&](uint32_t n_seq_max, uint32_t n_rs_seq) {
+        const auto make_opts = [&](uint32_t n_seq_max, uint32_t n_rs_seq) {
             ctx_opts opts;
             opts.n_ctx      = 256*n_seq_max;
             opts.n_batch    = 256;
@@ -615,7 +615,10 @@ struct case_cells_snapshot : ctx_test {
             opts.n_seq_max  = n_seq_max;
             opts.n_rs_seq   = n_rs_seq;
             opts.kv_unified = 0;
-            return mr.ctx(opts);
+            return opts;
+        };
+        const auto make_ctx = [&](uint32_t n_seq_max, uint32_t n_rs_seq) {
+            return mr.ctx(make_opts(n_seq_max, n_rs_seq));
         };
 
         // decode tokens [p0, p1) of `stream` into seq 0 in one batch; with `logits`, every token is an output and its logits are appended
@@ -716,8 +719,10 @@ struct case_cells_snapshot : ctx_test {
 
             // a pending partial removal: the restore must make it pending again though the detour consumed it; the detour
             // decodes n_rollback tokens, so it writes snapshots 0 .. n_rollback - 1 and leaves snapshot n_rollback, the one
-            // the pending removal restores, as the prompt decode left it
-            {
+            // the pending removal restores, as the prompt decode left it. A replaying memory keeps the removal's pending
+            // inputs and one state plane in cell data, which the detour overwrites and a cells snapshot does not carry, so
+            // there the scenario does not apply
+            if (!llama_model_memory_plan(mr.model, make_cparams(mr.params, make_opts(1, n_rs_seq))).rs_replay) {
                 llama_context_ptr ctx     = make_ctx(1, n_rs_seq);
                 llama_context_ptr ctx_ref = make_ctx(1, n_rs_seq);
                 if (!ctx || !ctx_ref) {

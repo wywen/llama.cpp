@@ -187,6 +187,7 @@ struct llama_memory_plan {
     uint32_t n_seq_max;
     uint32_t n_ubatch;
     uint32_t n_rs_seq;
+    bool     rs_replay;   // rollback replays the kept tokens from one state plane instead of keeping n_rs_seq snapshots
     bool     flash_attn;  // as the memory is built; automatic flash attention counts as enabled
     bool     kv_unified;
     bool     offload_kqv;
