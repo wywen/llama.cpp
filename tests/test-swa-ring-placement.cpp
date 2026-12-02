@@ -13,6 +13,7 @@
 #include "../src/llama-kv-cache-dsv4.h"
 #include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-memory-hybrid-iswa.h"
+#include "../src/llama-model.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -217,6 +218,14 @@ static void test_model(const std::string & path, coverage & cov) {
 
     const llama_memory_swa_placement pl = llama_memory_seq_swa_placement(llama_get_memory(ctx), 0);
     if (pl.n_cells == 0 || !get_caches(ctx).swa) {
+        llama_free(ctx);
+        llama_model_free(model);
+        return;
+    }
+
+    // a position of several components cannot name one cell, so such a ring places by slot search (see the cache)
+    if (model->hparams.n_pos_per_embd() != 1) {
+        printf("%-40s positions of %u components, the ring places by slot search, skipped\n", name.c_str(), model->hparams.n_pos_per_embd());
         llama_free(ctx);
         llama_model_free(model);
         return;
