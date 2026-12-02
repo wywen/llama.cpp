@@ -1298,9 +1298,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         // without per-layer embeddings (Gemma 4 12B), full attention layers have no V projection and use K as V
         for (uint32_t il = 0; il < model->hparams.n_layer(); il++) {
             if (!model->hparams.is_swa(il)) {
-                model->layers[il].wv      = nullptr;
-                model->layers[il].wv_s    = nullptr;
-                model->layers[il].wv_in_s = nullptr;
+                model->layers[il].wv = nullptr;
             }
         }
     }
@@ -1823,7 +1821,6 @@ static bool moe_implemented(const llm_arch arch) {
         return true;
     }
     switch (arch) {
-        case LLM_ARCH_GEMMA4:
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_GEMMA4:
         case LLM_ARCH_REFACT:
