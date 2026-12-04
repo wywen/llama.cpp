@@ -1137,6 +1137,8 @@ int main(int argc, char ** argv) {
 
         log_maybe("\n");
 
+        // with 64 laps every node is a split of its own, more splits and more input copies than a new scheduler has
+        // room for, so the scheduler grows its splits, its tensor contexts and its backend id arrays
         for (int n_laps : { 1, 4, 64 }) {
             for (int tensor_len : { 2, 4096 }) {
                 case_begin("stress_test_linked_list n_laps = %3d, tensor_len = %4d", n_laps, tensor_len);
