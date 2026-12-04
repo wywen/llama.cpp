@@ -463,7 +463,7 @@ static void hmx_f16_dequant_weight_chunk(
     state.n_tiles_per_task  = n_tiles_per_task;
     state.dst               = p->vtcm_dst;
     state.src               = (const uint8_t *) p->weight_src_ddr;
-    state.task_fn           = (p->weight_type == HTP_TYPE_NVFP4 && p->w_scale) ? dequantize_tiled_weight_to_fp16_task_nvfp4_scaled
+    state.task_fn           = (p->weight_type == HTP_TYPE_NVFP4 && p->w_scale)   ? dequantize_tiled_weight_to_fp16_task_nvfp4_scaled
                             : (p->weight_type == HTP_TYPE_F8_E4M3 && p->w_scale) ? dequantize_tiled_weight_to_fp16_task_f8_e4m3_scaled
                             : p->dequant_worker_fn;
     state.n_cols            = p->n_cols;
