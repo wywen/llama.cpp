@@ -2022,7 +2022,7 @@ static bool check_nextn_outputs(const llm_arch arch, const size_t seed, const fl
     ggml_backend_dev_t cpu_only[] = { nullptr };
     model_params.devices  = cpu_only;
     model_params.load_mtp = true;
-    tensor_data_params tensor_params = { seed, stdev, /*sensitive =*/ false, arch };
+    tensor_data_params tensor_params = { seed, stdev, /*sensitive =*/ false, arch, /*pos_invariant =*/ false };
     llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
     if (!model) {
         result = "failed to create the model";
@@ -2135,7 +2135,7 @@ static bool check_nextn_borrowed_head(const llm_arch arch, const size_t seed, co
     ggml_backend_dev_t cpu_only[] = { nullptr };
     model_params.devices  = cpu_only;
     model_params.load_mtp = true;
-    tensor_data_params tensor_params = { seed, stdev, /*sensitive =*/ false, arch };
+    tensor_data_params tensor_params = { seed, stdev, /*sensitive =*/ false, arch, /*pos_invariant =*/ false };
     llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
     if (!model) {
         result = "failed to create the model";
@@ -2241,7 +2241,7 @@ static bool check_nextn_dense_decode(const llm_arch arch, const size_t seed, con
     ggml_backend_dev_t cpu_only[] = { nullptr };
     model_params.devices  = cpu_only;
     model_params.load_mtp = true;
-    tensor_data_params tensor_params = { seed, stdev, /*sensitive =*/ false, arch };
+    tensor_data_params tensor_params = { seed, stdev, /*sensitive =*/ false, arch, /*pos_invariant =*/ false };
     llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
     if (!model) {
         result = "failed to create the model";
