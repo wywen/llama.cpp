@@ -1,7 +1,8 @@
-#include "models.h"
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "models.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1337,11 +1338,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     };
 
     const int64_t n_tokens = ubatch->n_tokens;
-    const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
-    const int64_t eos      = hparams.ple_eos_token_id;
-    const int64_t n_prev   = n_gram - 1;
+    const int64_t                n_prev   = hparams.ple_ngram_size - 1;
+    const llama_ple_ngram_params params   = llama_model_ple_ngram_params(&model);
 
     std::vector<int32_t> idx(n_heads * n_tokens);
 
@@ -1356,31 +1355,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        llama_ple_ngram_rows(params, tok_of(i), prev.data() + i * n_prev, idx.data() + i * n_heads);
     }
 
     {
@@ -1393,6 +1368,55 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+}
+
+llama_ple_ngram_params llama_model_ple_ngram_params(const llama_model * model) {
+    const auto & hparams = model->hparams;
+    if (model->arch != LLM_ARCH_QWEN4EXP || hparams.ple_n_heads == 0) {
+        return {};
+    }
+    return {
+        /*.ngram_size       =*/hparams.ple_ngram_size,
+        /*.heads_per_ngram  =*/hparams.ple_heads_per_ngram,
+        /*.eos              =*/(llama_token) hparams.ple_eos_token_id,
+        /*.multipliers      =*/hparams.ple_layer_multipliers.data(),
+        /*.head_offsets     =*/hparams.ple_head_offsets.data(),
+        /*.head_vocab_sizes =*/hparams.ple_head_vocab_sizes.data(),
+    };
+}
+
+void llama_ple_ngram_rows(const llama_ple_ngram_params & params,
+                          llama_token                    tok,
+                          const llama_token *            prev,
+                          int32_t *                      rows) {
+    const uint32_t n_gram = params.ngram_size;
+    const uint32_t n_prev = n_gram - 1;
+    GGML_ASSERT(n_gram >= 2 && n_gram <= LLAMA_MAX_PLE_NGRAM);
+
+    // an EOS in the window resets everything at or before it
+    // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+    // the EOS of the token itself does not cut its own context, as in the reference
+    int64_t ctx[LLAMA_MAX_PLE_NGRAM];
+    ctx[0]   = tok;
+    bool cut = false;
+    for (uint32_t s = 1; s < n_gram; ++s) {
+        // predecessor s positions back; prev[] is oldest-first
+        const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[n_prev - s];
+        cut                 = cut || t < 0 || t == params.eos;
+        ctx[s]              = cut ? params.eos : t;
+    }
+
+    for (uint32_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * params.multipliers[0];
+        for (uint32_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * params.multipliers[j];
+        }
+        const uint32_t base = (n - 2) * params.heads_per_ngram;
+        for (uint32_t g = 0; g < params.heads_per_ngram; ++g) {
+            const uint32_t h_i = base + g;
+            rows[h_i]          = (int32_t) (mixed % params.head_vocab_sizes[h_i] + params.head_offsets[h_i]);
+        }
+    }
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
