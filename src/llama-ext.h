@@ -158,6 +158,34 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
 //
+// qwen4exp n-gram (PLE) rows
+//
+
+// What a token's n-gram rows of per_layer_token_embd depend on besides its tokens: the hash of
+// the n-grams of 2..ngram_size tokens ending at it, heads_per_ngram heads each. The arrays hold
+// ngram_size multipliers and (ngram_size - 1) * heads_per_ngram head ranges.
+struct llama_ple_ngram_params {
+    uint32_t         ngram_size       = 0;  // 0: the model has no n-gram rows
+    uint32_t         heads_per_ngram  = 0;
+    llama_token      eos              = LLAMA_TOKEN_NULL;
+    const uint64_t * multipliers      = nullptr;
+    const uint32_t * head_offsets     = nullptr;
+    const uint32_t * head_vocab_sizes = nullptr;
+};
+
+// The n-gram params of a loaded model, pointing into its hparams; ngram_size 0 when it has none.
+LLAMA_API llama_ple_ngram_params llama_model_ple_ngram_params(const struct llama_model * model);
+
+// Writes the (ngram_size - 1) * heads_per_ngram rows token `tok` reads. `prev` holds its
+// ngram_size - 1 predecessors, oldest first, LLAMA_TOKEN_NULL where there is none. A missing
+// predecessor or an EOS among them cuts the context: it and everything before it read as EOS.
+// The token's own EOS does not cut.
+LLAMA_API void llama_ple_ngram_rows(const llama_ple_ngram_params & params,
+                                    llama_token                    tok,
+                                    const llama_token *            prev,
+                                    int32_t *                      rows);
+
+//
 // memory planning
 //
 
