@@ -2194,10 +2194,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (per_layer_tok_embd_s->type != GGML_TYPE_F32 || ggml_nelements(per_layer_tok_embd_s) != 1) {
             throw std::runtime_error(format("%s must be one f32", ggml_get_name(per_layer_tok_embd_s)));
         }
-        const auto & w = ml.require_weight(ggml_get_name(per_layer_tok_embd_s));
-        const auto & file = ml.files.at(w.idx);
-        file->seek(w.offs, SEEK_SET);
-        file->read_raw(&per_layer_tok_embd_scale, sizeof(per_layer_tok_embd_scale));
+        if (const auto * w = ml.get_weight(ggml_get_name(per_layer_tok_embd_s)); w != nullptr && w->idx < ml.files.size()) {
+            const auto & file = ml.files.at(w->idx);
+            file->seek(w->offs, SEEK_SET);
+            file->read_raw(&per_layer_tok_embd_scale, sizeof(per_layer_tok_embd_scale));
+        } else {
+            // a model built in memory has no file to read: its scale holds its value
+            ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+        }
     }
 
     load_tensors_hadamard();
