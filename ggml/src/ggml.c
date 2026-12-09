@@ -6884,11 +6884,13 @@ struct ggml_hash_set ggml_hash_set_new(size_t size) {
     result.size = size;
     result.keys = GGML_MALLOC(sizeof(struct ggml_tensor *) * size);
     result.used = GGML_CALLOC(ggml_bitset_size(size), sizeof(ggml_bitset_t));
+    result.generation = ggml_graph_next_uid();
     return result;
 }
 
 void ggml_hash_set_reset(struct ggml_hash_set * hash_set) {
     memset(hash_set->used, 0, sizeof(ggml_bitset_t) * ggml_bitset_size(hash_set->size));
+    hash_set->generation = ggml_graph_next_uid();
 }
 
 void ggml_hash_set_free(struct ggml_hash_set * hash_set) {
@@ -7769,7 +7771,7 @@ struct ggml_cgraph * ggml_new_graph_custom(struct ggml_context * ctx, size_t siz
         /*.grad_accs    =*/ grad_accs_ptr,
         /*.leafs        =*/ leafs_ptr,
         /*.use_counts   =*/ use_counts_ptr,
-        /*.hash_table   =*/ { hash_size, hash_used, hash_keys_ptr },
+        /*.hash_table   =*/ { hash_size, hash_used, hash_keys_ptr, 0 },
         /*.order        =*/ GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT,
         /*.uid          =*/ 0,
     };

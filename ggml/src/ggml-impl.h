@@ -282,6 +282,7 @@ struct ggml_hash_set {
     size_t size;
     ggml_bitset_t * used;       // whether or not the keys are in use i.e. set
     struct ggml_tensor ** keys; // actual tensors in the set, keys[i] is only defined if ggml_bitset_get(used, i)
+    uint64_t generation;        // unique in the process, new on create, reset and each scheduler split; 0 is never used
 };
 
 struct ggml_hash_set ggml_hash_set_new(size_t size);
