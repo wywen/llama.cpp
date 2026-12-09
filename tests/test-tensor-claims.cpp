@@ -858,6 +858,65 @@ static void test_alloc_only(const std::string & dir, const std::string & name, c
 }
 #endif
 
+// a per-layer token embedding table and its scale in an alloc-only buffer: llama reads the scale from the file
+static void test_alloc_only_scale(const std::string & dir, checker & check) {
+    const std::string src  = dir + "/qwen4exp-moe.gguf";
+    const std::string path = dir + "/qwen4exp-moe-ple-scale.gguf";
+    printf("qwen4exp-moe (alloc-only per-layer scale)\n");
+
+    g_alloc_only_buft.device = &g_alloc_only_dev;
+    g_alloc_only_reg.context = &g_alloc_only_dev;
+
+    {
+        ggml_context * data = nullptr;
+        gguf_context_ptr in(gguf_init_from_file(src.c_str(), { /*.no_alloc =*/ false, /*.ctx =*/ &data }));
+        if (!in) {
+            throw std::runtime_error("failed to read " + src);
+        }
+        ggml_context_ptr data_ptr(data);
+        gguf_context_ptr out(gguf_init_empty());
+        gguf_set_kv(out.get(), in.get());
+        for (int64_t i = 0; i < gguf_get_n_tensors(in.get()); ++i) {
+            gguf_add_tensor(out.get(), ggml_get_tensor(data, gguf_get_tensor_name(in.get(), i)));
+        }
+        ggml_context_ptr scale_ctx(ggml_init({ /*.mem_size =*/ ggml_tensor_overhead() + 64, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false }));
+        ggml_tensor * scale = ggml_new_tensor_1d(scale_ctx.get(), GGML_TYPE_F32, 1);
+        ggml_set_name(scale, "per_layer_token_embd.scale");
+        *(float *) scale->data = 0.375f;
+        gguf_add_tensor(out.get(), scale);
+        if (!gguf_write_to_file(out.get(), path.c_str(), false)) {
+            throw std::runtime_error("failed to write " + path);
+        }
+    }
+
+    ggml_backend_dev_t devices[] = { &g_alloc_only_dev, nullptr };
+    ggml_backend_buffer_type_t alloc_only[] = { &g_alloc_only_buft };
+    const llama_model_tensor_buft_override overrides[] = {
+        { "^per_layer_token_embd\\.", &g_alloc_only_buft },
+        { nullptr, nullptr },
+    };
+    load_result res;
+    load_model(res, path, [&](llama_model_params & p) {
+        p.devices               = devices;
+        p.n_gpu_layers          = 999;
+        p.load_mode             = LLAMA_LOAD_MODE_NONE;
+        p.lazy_mode             = LLAMA_LAZY_MODE_OFF;
+        p.use_extra_bufts       = false;
+        p.alloc_only_bufts      = alloc_only;
+        p.n_alloc_only_bufts    = 1;
+        p.tensor_buft_overrides = overrides;
+    });
+    check(res.model != nullptr, "qwen4exp-moe: loads with its per-layer table and scale alloc-only");
+    if (res.model) {
+        const ggml_tensor * s = res.model->per_layer_tok_embd_s;
+        check(s != nullptr && s->buffer != nullptr && ggml_backend_buffer_get_type(s->buffer) == &g_alloc_only_buft,
+            "qwen4exp-moe: the per-layer scale is placed in the alloc-only type");
+        check(res.model->per_layer_tok_embd_scale == 0.375f, "qwen4exp-moe: the per-layer scale is read from the file");
+    }
+    res.model.reset();
+    std::filesystem::remove(path);
+}
+
 int main(int argc, char ** argv) {
     std::string dir_models;
     if (argc == 3 && strcmp(argv[1], "--models") == 0) {
@@ -892,6 +951,14 @@ int main(int argc, char ** argv) {
             check(false, std::string(name) + ": runs");
         }
     }
+#ifndef _WIN32
+    try {
+        test_alloc_only_scale(dir_models, check);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "qwen4exp-moe: %s\n", e.what());
+        check(false, "qwen4exp-moe (alloc-only per-layer scale): runs");
+    }
+#endif
 
     llama_backend_free();
     printf("%s\n", check.n_fail == 0 ? "OK" : "FAIL");
