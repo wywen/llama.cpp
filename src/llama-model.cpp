@@ -2190,11 +2190,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (per_layer_tok_embd_s) {
-        if (per_layer_tok_embd_s->buffer && ml.alloc_only_bufts.count(ggml_backend_buffer_get_type(per_layer_tok_embd_s->buffer)) > 0) {
-            throw std::runtime_error(format("%s is read at load, but it is placed in alloc-only buffer type %s",
-                ggml_get_name(per_layer_tok_embd_s), ggml_backend_buffer_name(per_layer_tok_embd_s->buffer)));
+        // read from the file, not the tensor: its buffer may be one llama only allocates
+        if (per_layer_tok_embd_s->type != GGML_TYPE_F32 || ggml_nelements(per_layer_tok_embd_s) != 1) {
+            throw std::runtime_error(format("%s must be one f32", ggml_get_name(per_layer_tok_embd_s)));
         }
-        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+        const auto & w = ml.require_weight(ggml_get_name(per_layer_tok_embd_s));
+        const auto & file = ml.files.at(w.idx);
+        file->seek(w.offs, SEEK_SET);
+        file->read_raw(&per_layer_tok_embd_scale, sizeof(per_layer_tok_embd_scale));
     }
 
     load_tensors_hadamard();
