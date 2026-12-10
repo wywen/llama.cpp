@@ -1160,7 +1160,7 @@ protected:
             const bool ascending = std::adjacent_find(target_layer_ids, target_layer_ids + target_layer_ids_n,
                     [](int32_t a, int32_t b) { return a >= b; }) == target_layer_ids + target_layer_ids_n;
 
-            use_dev_features = opt.dev_features && ascending && (env == nullptr || atoi(env) != 0);
+            use_dev_features = opt.dev_features && this->params.dflash_dev_features && ascending && (env == nullptr || atoi(env) != 0);
             if (use_dev_features) {
                 llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
                 use_dev_features = llama_supports_embd_row(ctx_dft);

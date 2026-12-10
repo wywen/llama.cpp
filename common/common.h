@@ -355,6 +355,7 @@ struct common_params_speculative_draft {
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+    bool dflash_dev_features = true; // DFlash: inject target features from the target's device buffer when it can (env LLAMA_DFLASH_DEV=0 also disables)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
