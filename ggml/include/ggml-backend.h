@@ -528,7 +528,6 @@ extern "C" {
     // begin, the copies that are not host weights, a synchronize of the split backend if one of them reads host
     // memory later, prefetch, the host weight copies, then the compute.
     GGML_API ggml_backend_t       ggml_backend_sched_get_split_backend(ggml_backend_sched_t sched, int split_id);
-    GGML_API struct ggml_cgraph * ggml_backend_sched_get_split_graph(ggml_backend_sched_t sched, int split_id);
     // How many inputs of the split the loop copies: its host weights, or the others
     GGML_API int                  ggml_backend_sched_split_n_copies(ggml_backend_sched_t sched, int split_id, bool host_weights);
     // Waits for the backend of the split before, if the split has no input and runs on another backend

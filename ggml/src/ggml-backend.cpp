@@ -3123,12 +3123,6 @@ ggml_backend_t ggml_backend_sched_get_split_backend(ggml_backend_sched_t sched, 
     return sched->backends[sched->splits[split_id].backend_id];
 }
 
-struct ggml_cgraph * ggml_backend_sched_get_split_graph(ggml_backend_sched_t sched, int split_id) {
-    GGML_ASSERT(sched);
-    GGML_ASSERT(split_id >= 0 && split_id < sched->n_splits);
-    return &sched->splits[split_id].graph;
-}
-
 int ggml_backend_sched_split_n_copies(ggml_backend_sched_t sched, int split_id, bool host_weights) {
     GGML_ASSERT(sched);
     GGML_ASSERT(split_id >= 0 && split_id < sched->n_splits);
