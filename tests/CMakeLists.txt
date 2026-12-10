@@ -356,6 +356,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     set_tests_properties(test-graph-reserve-embd PROPERTIES FIXTURES_REQUIRED generate-models)
 
+    # Test that a context's layer_name_base renumbers the layers its memory and graphs name, using the generated dummy models
+    llama_build(test-layer-name-base.cpp)
+    llama_test(
+        test-layer-name-base
+        LABEL main
+        ARGS --models "${MODEL_DIR}"
+    )
+    set_tests_properties(test-layer-name-base PROPERTIES FIXTURES_REQUIRED generate-models)
+
     llama_build(test-swa-ring-placement.cpp)
     llama_test(
         test-swa-ring-placement

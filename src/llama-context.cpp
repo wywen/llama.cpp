@@ -323,8 +323,9 @@ llama_memory_cparams llama_cparams_memory_shape(const llama_model & model, const
         cparams.n_rs_seq = 0;
     }
 
-    cparams.offload_kqv = params.offload_kqv;
-    cparams.ctx_type    = params.ctx_type;
+    cparams.offload_kqv     = params.offload_kqv;
+    cparams.ctx_type        = params.ctx_type;
+    cparams.layer_name_base = params.layer_name_base;
     cparams.n_ctx       = params.n_ctx == 0 ? hparams.n_ctx_train : params.n_ctx;
 
     cparams.ctx_other        = nullptr;
@@ -436,6 +437,7 @@ llama_memory_i * llama_context_create_memory(
         /*.buft_user_data    =*/ params.cb_memory_buft_user_data,
         /*.rot_set           =*/ params.cb_kv_rot_set,
         /*.rot_set_user_data =*/ params.cb_kv_rot_set_user_data,
+        /*.layer_name_base   =*/ cparams.layer_name_base,
     });
 
     return model.create_memory(params_mem, cparams);
@@ -3606,7 +3608,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 llm_graph_cb llama_context::graph_get_cb() const {
     return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
-            ggml_format_name(cur, "%s-%d", name, il);
+            ggml_format_name(cur, "%s-%d", name, il + (int) cparams.layer_name_base);
         } else {
             ggml_set_name(cur, name);
         }
@@ -4833,6 +4835,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.layer_name_base             =*/ 0,
     };
 
     return result;

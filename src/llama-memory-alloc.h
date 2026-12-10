@@ -65,6 +65,8 @@ struct llama_memory_buft_params {
     // receives each rotation matrix's contents in place of the host write into it, nullptr writes them
     llama_kv_rot_set_callback rot_set = nullptr;
     void * rot_set_user_data = nullptr;
+    // added to each layer number the memory gives a name, see llama_context_params::layer_name_base
+    uint32_t layer_name_base = 0;
 };
 
 class llama_memory_buft_scope {
