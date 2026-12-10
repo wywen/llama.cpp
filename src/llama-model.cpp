@@ -1879,6 +1879,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.declare_tensors(params.declared_tensors, params.n_declared_tensors);
     ml.claim_tensors(params.claimed_tensors, params.n_claimed_tensors);
+    ml.set_alloc_only_bufts(params.alloc_only_bufts, params.n_alloc_only_bufts);
 
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {
@@ -2080,8 +2081,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.source == llama_model_loader::ctx_source::LAZY && !ml.no_alloc;
+        // the caller fills an alloc-only context: it is never mapped, locked or loaded
+        const bool is_alloc_only = ctx_key.source == llama_model_loader::ctx_source::ALLOC_ONLY;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if ((ml.use_mmap || is_lazy_mapped) && !is_alloc_only && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2116,7 +2119,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
             }
             // lock the buffers that hold the tensors: a multi_buffer has no base, and its parts are pageable memory when pinning fails
-            if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf)) {
+            if (use_mlock && !ml.no_alloc && !is_alloc_only && ggml_backend_buffer_is_host(buf)) {
                 std::vector<ggml_backend_buffer_t> lock_bufs;
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
@@ -2146,7 +2149,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
-        ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
+        if (!is_alloc_only) {
+            ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
+        }
     }
 
     if (llama_supports_gpu_offload()) {
@@ -2186,9 +2191,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // load tensor data
-    for (auto & [ctx, bufs] : ctx_bufs) {
-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+    // with no bytes to read (e.g. every weight is alloc-only), no context loads, and the load ends here
+    if (!ml.files.empty() && ml.size_data == 0) {
+        if (!ml.finish_loading(params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+    } else {
+        for (auto & [ctx, bufs] : ctx_bufs) {
+            if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+                return false;
+            }
         }
     }
 
@@ -2200,7 +2212,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (per_layer_tok_embd_s) {
-        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+        // read from the file, not the tensor: its buffer may be one llama only allocates
+        if (per_layer_tok_embd_s->type != GGML_TYPE_F32 || ggml_nelements(per_layer_tok_embd_s) != 1) {
+            throw std::runtime_error(format("%s must be one f32", ggml_get_name(per_layer_tok_embd_s)));
+        }
+        if (const auto * w = ml.get_weight(ggml_get_name(per_layer_tok_embd_s)); w != nullptr && w->idx < ml.files.size()) {
+            const auto & file = ml.files.at(w->idx);
+            file->seek(w->offs, SEEK_SET);
+            file->read_raw(&per_layer_tok_embd_scale, sizeof(per_layer_tok_embd_scale));
+        } else {
+            // a model built in memory has no file to read: its scale holds its value
+            ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+        }
     }
 
     load_tensors_hadamard();
@@ -3739,6 +3762,8 @@ llama_model_params llama_model_default_params() {
         /*.n_declared_tensors          =*/ 0,
         /*.claimed_tensors             =*/ nullptr,
         /*.n_claimed_tensors           =*/ 0,
+        /*.alloc_only_bufts            =*/ nullptr,
+        /*.n_alloc_only_bufts          =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.use_mmap_prefetch           =*/ true,
         /*.check_tensors               =*/ false,

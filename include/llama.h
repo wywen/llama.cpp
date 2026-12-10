@@ -418,6 +418,14 @@ extern "C" {
         const struct llama_tensor_claim * claimed_tensors;
         size_t n_claimed_tensors;
 
+        // buffer types whose tensors the caller fills: every tensor that the model places in one of these types is
+        // allocated as usual (ggml_backend_alloc_ctx_tensors_from_buft, the type's alloc_buffer and init_tensor), and
+        // llama neither reads, maps, prefetches, locks nor checks its data. A tensor placed in any other type loads as
+        // usual, also where it is another instance of the same weight (e.g. the token embeddings duplicated as the
+        // output). The load fails for a null entry or a type listed twice
+        const ggml_backend_buffer_type_t * alloc_only_bufts;
+        size_t n_alloc_only_bufts;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool use_mmap_prefetch; // prefetch the mmap'd model file

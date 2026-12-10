@@ -149,12 +149,13 @@ struct llama_model_loader {
 
     // where the tensors of a context take their data from
     enum class ctx_source {
-        FILE,      // the tensor's own range of the file, mapped or read
-        LAZY,      // the tensor's own range of the file, read on demand
-        NO_DATA,   // none: a tensor claimed with LLAMA_TENSOR_CLAIM_NO_DATA, metadata only
+        FILE,       // the tensor's own range of the file, mapped or read
+        LAZY,       // the tensor's own range of the file, read on demand
+        NO_DATA,    // none: a tensor claimed with LLAMA_TENSOR_CLAIM_NO_DATA, metadata only
+        ALLOC_ONLY, // none: a tensor placed in a type of llama_model_params::alloc_only_bufts, allocated but never read
     };
 
-    // lazy and no-data tensors need dedicated contexts: none can be wrapped in place in a mapping
+    // lazy, no-data and alloc-only tensors need dedicated contexts: none can be wrapped in place in a mapping
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         ctx_source source;
@@ -181,22 +182,22 @@ struct llama_model_loader {
     // the claimed tensors that the model creates as metadata only (LLAMA_TENSOR_CLAIM_NO_DATA): files or declared
     std::set<std::string> no_data;
 
+    // buffer types whose tensors llama allocates but never reads, see llama_model_params::alloc_only_bufts
+    std::set<ggml_backend_buffer_type_t> alloc_only_bufts;
+
     void declare_tensors(const llama_tensor_decl * decls, size_t n);
     void claim_tensors(const llama_tensor_claim * claims, size_t n);
+    void set_alloc_only_bufts(const ggml_backend_buffer_type_t * bufts, size_t n);
 
     bool is_declared(const std::string & name) const {
         return declared.count(name) > 0;
     }
 
-    // whether size_data sums the bytes of the weight: neither declared (not in the files) nor claimed (not read)
-    bool is_summed(const std::string & name) const {
-        return !is_declared(name) && claimed.count(name) == 0;
-    }
-
-    // by file, the ranges of the claimed tensors: llama never reads them, so they are not prefetched, not locked, and unmapped once loading is done
+    // by file, the ranges that llama never reads: the claimed tensors, and the weights whose every instance is alloc-only
+    // they are not prefetched, not locked, and unmapped once loading is done
     std::map<uint32_t, llama_mmap::ranges> caller_ranges;
 
-    // the ranges of file idx that loading does not read whole: the lazy tables and the claimed tensors
+    // the ranges of file idx that loading does not read whole: the lazy tables and the caller ranges
     llama_mmap::ranges unread_ranges(uint32_t idx) const;
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
@@ -296,6 +297,10 @@ struct llama_model_loader {
     // read a byte range of a weight's data
     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
+
+    // unmaps what the loaded tensors do not use and reports the end of the load
+    // returns false if cancelled by progress_callback
+    bool finish_loading(llama_progress_callback progress_callback, void * progress_callback_user_data);
 
     // Returns false if cancelled by progress_callback
     bool load_all_data(

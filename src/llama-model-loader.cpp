@@ -1049,6 +1049,24 @@ void llama_model_loader::claim_tensors(const llama_tensor_claim * claims, size_t
     }
 }
 
+void llama_model_loader::set_alloc_only_bufts(const ggml_backend_buffer_type_t * bufts, size_t n) {
+    if (n == 0) {
+        return;
+    }
+    if (bufts == nullptr) {
+        throw std::runtime_error("alloc-only buffer types are set, but the list is null");
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        if (bufts[i] == nullptr) {
+            throw std::runtime_error(format("alloc-only buffer type %zu is null", i));
+        }
+        if (!alloc_only_bufts.insert(bufts[i]).second) {
+            throw std::runtime_error(format("alloc-only buffer type %s is listed twice", ggml_backend_buft_name(bufts[i])));
+        }
+    }
+}
+
 struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string & name) const {
     struct ggml_tensor * tensor = get_tensor_meta(name.c_str());
     if (!tensor) {
@@ -1378,9 +1396,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             const size_t nbytes = ggml_nbytes(t_meta);
             LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
 
-            if (is_summed(tn.str())) {
-                size_data -= nbytes;
-            }
             n_created++;
 
             // the generic pass creates the scales of a weight only beside the weight, so they go unused with it, e.g.
@@ -1390,9 +1405,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     const std::string name = LLM_TN_IMPL(tn.arch, tn.tensor, suffix, tn.bid, tn.xid).str();
                     const ggml_tensor * t_scale = get_tensor_meta(name.c_str());
                     if (t_scale != nullptr && skipped.insert(name).second) {
-                        if (is_summed(name)) {
-                            size_data -= ggml_nbytes(t_scale);
-                        }
                         n_created++;
                     }
                 }
@@ -1605,6 +1617,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
         GGML_ASSERT(buft != nullptr);
+        if (alloc_only_bufts.count(buft) > 0) {
+            source = ctx_source::ALLOC_ONLY;
+        }
         ggml_context * ctx = ctx_for_buft(buft);
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
@@ -1660,6 +1675,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    // each instance of a weight takes the source of its own buffer type: a duplicate can be alloc-only while the original loads
+    if (source == ctx_source::FILE && alloc_only_bufts.count(buft) > 0) {
+        source = ctx_source::ALLOC_ONLY;
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -1675,9 +1695,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
 
-    if (duplicated) {
-        size_data += ggml_nbytes(&t_meta);
-    } else {
+    if (!duplicated) {
         n_created++;
     }
 
@@ -1735,6 +1753,32 @@ llama_mmap::ranges llama_model_loader::unread_ranges(uint32_t idx) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+    // the bytes that loading reads, summed per tensor instance as load_all_data counts them: a duplicate in another
+    // buffer type is read again, and alloc-only and no-data instances are not read
+    // the weights read by no instance are left to the caller, like the claimed tensors
+    std::unordered_set<const llama_tensor_weight *> read;
+    std::unordered_set<const llama_tensor_weight *> alloc_only;
+    for (const auto & [key, ctx] : ctx_map) {
+        const bool is_read = key.source == ctx_source::FILE || key.source == ctx_source::LAZY;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+            const llama_tensor_weight * w = get_weight(ggml_get_name(t));
+            if (w == nullptr) {
+                continue;
+            }
+            if (is_read) {
+                size_data += ggml_nbytes(t);
+                read.insert(w);
+            } else if (key.source == ctx_source::ALLOC_ONLY) {
+                alloc_only.insert(w);
+            }
+        }
+    }
+    for (const llama_tensor_weight * w : alloc_only) {
+        if (read.count(w) == 0) {
+            caller_ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(w->tensor));
+        }
+    }
+
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
@@ -1766,14 +1810,6 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 mlock_mmaps->emplace_back(std::move(mlock_mmap));
             }
             mappings.emplace_back(std::move(mapping));
-        }
-    }
-
-    // compute the total size of all tensors for progress reporting
-    for (const auto & it : weights_map) {
-        // the caller loads a claimed tensor itself
-        if (claimed.count(it.first) == 0) {
-            size_data += ggml_nbytes(it.second.tensor);
         }
     }
 }
@@ -2192,29 +2228,35 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
-        if (use_mmap) {
-            for (uint32_t idx = 0; idx < mappings.size(); idx++) {
-                const auto & mmap_used = mmaps_used.at(idx);
-                auto & mapping = mappings.at(idx);
-                mapping->unmap_fragment(0, mmap_used.first);
-                if (mmap_used.second != 0) {
-                    mapping->unmap_fragment(mmap_used.second, mapping->size());
-                }
-                // the claimed tensors lie outside every buffer that wraps the mapping
-                const auto it = caller_ranges.find(idx);
-                if (it != caller_ranges.end()) {
-                    for (const auto & range : it->second) {
-                        mapping->unmap_fragment(range.first, range.second);
-                    }
+        return finish_loading(progress_callback, progress_callback_user_data);
+    }
+
+    return true;
+}
+
+bool llama_model_loader::finish_loading(llama_progress_callback progress_callback, void * progress_callback_user_data) {
+    // unmap offloaded tensors and metadata
+    if (use_mmap) {
+        for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+            const auto & mmap_used = mmaps_used.at(idx);
+            auto & mapping = mappings.at(idx);
+            mapping->unmap_fragment(0, mmap_used.first);
+            if (mmap_used.second != 0) {
+                mapping->unmap_fragment(mmap_used.second, mapping->size());
+            }
+            // the caller ranges lie outside every buffer that wraps the mapping
+            const auto it = caller_ranges.find(idx);
+            if (it != caller_ranges.end()) {
+                for (const auto & range : it->second) {
+                    mapping->unmap_fragment(range.first, range.second);
                 }
             }
         }
-        if (progress_callback) {
-            // Even though the model is done loading, we still honor
-            // cancellation since we need to free allocations.
-            return progress_callback(1.0f, progress_callback_user_data);
-        }
+    }
+    if (progress_callback) {
+        // Even though the model is done loading, we still honor
+        // cancellation since we need to free allocations.
+        return progress_callback(1.0f, progress_callback_user_data);
     }
 
     return true;
