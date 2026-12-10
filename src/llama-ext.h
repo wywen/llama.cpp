@@ -58,6 +58,21 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve_extent(
         uint32_t n_cells);
 LLAMA_API struct ggml_cgraph * llama_graph_reserve_widest_extent(struct llama_context * ctx, uint32_t n_cells);
 
+// As llama_graph_reserve and llama_graph_reserve_extent, for a ubatch of embedding rows of the model's input width
+// (n_embd_inp_enc) instead of tokens: the graph decode builds for an embedding batch, such as a DFlash draft's
+// injection of its target's layer inputs, which a token reserve never builds.
+LLAMA_API struct ggml_cgraph * llama_graph_reserve_embd(
+        struct llama_context * ctx,
+        uint32_t n_tokens,
+        uint32_t n_seqs,
+        uint32_t n_outputs);
+LLAMA_API struct ggml_cgraph * llama_graph_reserve_embd_extent(
+        struct llama_context * ctx,
+        uint32_t n_tokens,
+        uint32_t n_seqs,
+        uint32_t n_outputs,
+        uint32_t n_cells);
+
 // Whether the next decode reserves the scheduler again because a setting changed (a backend sampler,
 // an adapter, the attention type, ...); that reserve may reallocate the compute buffers.
 LLAMA_API bool llama_sched_reserve_pending(const struct llama_context * ctx);

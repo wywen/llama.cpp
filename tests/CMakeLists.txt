@@ -347,6 +347,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     set_tests_properties(test-plan-context PROPERTIES FIXTURES_REQUIRED generate-models)
 
+    # Test that an embedding reserve builds the graph of an embedding batch, using the generated dummy models
+    llama_build(test-graph-reserve-embd.cpp)
+    llama_test(
+        test-graph-reserve-embd
+        LABEL main
+        ARGS --models "${MODEL_DIR}"
+    )
+    set_tests_properties(test-graph-reserve-embd PROPERTIES FIXTURES_REQUIRED generate-models)
+
     llama_build(test-swa-ring-placement.cpp)
     llama_test(
         test-swa-ring-placement

@@ -313,7 +313,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
                 ext_factor, attn_factor, beta_fast, beta_slow);
 }
 
-// write one layer's injected K/V to its (sub-)cache
+// write one layer's injected K/V to its (sub-)cache; the V store, the layer's last node, is named l_out like a
+// decoder layer's output, so the injection graph marks each layer's end as the block graph does
 void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il) {
     if (use_iswa) {
         // route each layer's K/V to its sub-cache: SWA layers -> sliding cache, full -> dense
@@ -331,7 +332,9 @@ void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_te
             Vcur = llama_mul_mat_hadamard(ctx0, Vcur, v_rot);
         }
         ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, k_idxs, il));
-        ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, v_idxs, il));
+        ggml_tensor * v_store = kv->cpy_v(ctx0, Vcur, v_idxs, il);
+        cb(v_store, "l_out", il);
+        ggml_build_forward_expand(gf, v_store);
     } else {
         // rotate K/V into the cache's rotated space
         if (inp_attn->self_k_rot[il]) {
@@ -341,7 +344,9 @@ void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_te
             Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
         }
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
-        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
+        ggml_tensor * v_store = inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il);
+        cb(v_store, "l_out", il);
+        ggml_build_forward_expand(gf, v_store);
     }
 }
 

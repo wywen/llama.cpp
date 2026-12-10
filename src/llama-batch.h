@@ -218,9 +218,8 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
-    // a helper method for creating a well-defined ubatch of tokens
-    // TODO: support embeddings if needed in the future
-    llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
+    // a helper method for creating a well-defined ubatch of tokens, or of embedding rows of n_embd floats when n_embd > 0
+    llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs, uint32_t n_embd = 0);
 
 private:
     void clear();

@@ -3324,7 +3324,8 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
+        bool embd) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
 
     if (n_tokens % n_seqs != 0) {
@@ -3347,7 +3348,7 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_outputs = n_outputs;
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
-    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs, embd ? model.hparams.n_embd_inp_enc() : 0);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
@@ -5552,6 +5553,32 @@ struct ggml_cgraph * llama_graph_reserve_widest_extent(struct llama_context * ct
         return nullptr;
     }
     return ctx->graph_reserve_widest(mctx.get());
+}
+
+struct ggml_cgraph * llama_graph_reserve_embd(
+        struct llama_context * ctx,
+        uint32_t n_tokens,
+        uint32_t n_seqs,
+        uint32_t n_outputs) {
+    auto memory = ctx->get_memory();
+    llama_memory_context_ptr mctx;
+    if (memory) {
+        mctx = memory->init_full();
+    }
+    return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get(), false, nullptr, true);
+}
+
+struct ggml_cgraph * llama_graph_reserve_embd_extent(
+        struct llama_context * ctx,
+        uint32_t n_tokens,
+        uint32_t n_seqs,
+        uint32_t n_outputs,
+        uint32_t n_cells) {
+    llama_memory_context_ptr mctx;
+    if (!init_memory_at_extent(ctx, n_cells, mctx)) {
+        return nullptr;
+    }
+    return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get(), false, nullptr, true);
 }
 
 bool llama_sched_reserve_pending(const struct llama_context * ctx) {
