@@ -800,7 +800,7 @@ static void run_backend_barrier_cases() {
         return;
     }
 
-    ggml_backend_graph_optimize_params params = { ignore_alloc_dep, nullptr };
+    ggml_backend_graph_optimize_params params = { ignore_alloc_dep, nullptr, nullptr };
 
     const auto optimize = [&](const char * scenario, const std::vector<std::string> & expected) {
         test_ctx      tc;
