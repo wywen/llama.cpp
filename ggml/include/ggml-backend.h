@@ -537,6 +537,8 @@ extern "C" {
     // input to copy. `host_read_pending` is set if the copy reads host memory later, see ggml_backend_sched_split_begin
     GGML_API bool                 ggml_backend_sched_split_copy(ggml_backend_sched_t sched, int split_id, const struct ggml_tensor * copy, bool * host_read_pending);
     GGML_API void                 ggml_backend_sched_split_prefetch(ggml_backend_sched_t sched, int split_id);
+    // Computes the graph of the split as the loop does: with the split compute callback, if one is set
+    GGML_API enum ggml_status     ggml_backend_sched_split_compute(ggml_backend_sched_t sched, int split_id);
     // Calls the graph submit callback, if one is set
     GGML_API void                 ggml_backend_sched_graph_submitted(ggml_backend_sched_t sched, enum ggml_status status);
     GGML_API void                 ggml_backend_sched_set_graph_prepare_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_prepare_callback callback, void * user_data);

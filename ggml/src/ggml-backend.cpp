@@ -2469,6 +2469,13 @@ static void ggml_backend_sched_wait_prev_backend(ggml_backend_sched_t sched, int
     }
 }
 
+static enum ggml_status ggml_backend_sched_compute_graph(ggml_backend_sched_t sched, int split_id, int first, ggml_backend_t backend, struct ggml_cgraph * graph) {
+    if (sched->callback_split_compute) {
+        return sched->callback_split_compute(sched, split_id, first, backend, graph, sched->callback_split_compute_user_data);
+    }
+    return ggml_backend_graph_compute_async(backend, graph);
+}
+
 // true if the split loop copies `input`: its host weights last, see ggml_backend_sched_compute_splits
 static bool ggml_backend_sched_copies_input(ggml_backend_sched_t sched, struct ggml_tensor * input, bool host_weights) {
     return ggml_backend_sched_is_host_weight(input) == host_weights && sched->hv_tensor_requires_copy[hash_id(input)];
@@ -2495,10 +2502,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     };
 
     auto compute_graph = [&](int split_id, int first, ggml_backend_t backend, struct ggml_cgraph * graph) {
-        if (sched->callback_split_compute) {
-            return sched->callback_split_compute(sched, split_id, first, backend, graph, sched->callback_split_compute_user_data);
-        }
-        return ggml_backend_graph_compute_async(backend, graph);
+        return ggml_backend_sched_compute_graph(sched, split_id, first, backend, graph);
     };
 
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -3164,6 +3168,13 @@ void ggml_backend_sched_split_prefetch(ggml_backend_sched_t sched, int split_id)
     GGML_ASSERT(sched);
     GGML_ASSERT(split_id >= 0 && split_id < sched->n_splits);
     ggml_backend_sched_prefetch_inputs(sched, split_id);
+}
+
+enum ggml_status ggml_backend_sched_split_compute(ggml_backend_sched_t sched, int split_id) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(split_id >= 0 && split_id < sched->n_splits);
+    struct ggml_backend_sched_split * split = &sched->splits[split_id];
+    return ggml_backend_sched_compute_graph(sched, split_id, 0, sched->backends[split->backend_id], &split->graph);
 }
 
 void ggml_backend_sched_graph_submitted(ggml_backend_sched_t sched, enum ggml_status status) {
