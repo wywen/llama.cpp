@@ -341,16 +341,11 @@ llama_memory_cparams llama_cparams_memory_shape(const llama_model & model, const
         cparams.mem_shares_other = true;
     }
 
+    // EAGLE3 and DFlash read the token embedding and LM head of ctx_other's model when they have none of their own, and
+    // a DFlash draft reads the target's layer input device buffer; their memory is their own, so its shape does not
+    // depend on ctx_other, and a memory plan, made before any context exists, needs none (the context requires it)
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
-        if (model.tok_embd == nullptr || model.output == nullptr) {
-            if (params.ctx_other == nullptr) {
-                throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
-            }
-            cparams.ctx_other = params.ctx_other;
-        } else if (model.arch == LLM_ARCH_DFLASH) {
-            // used to read the target's layer input device buffer
-            cparams.ctx_other = params.ctx_other;
-        }
+        cparams.ctx_other = params.ctx_other;
     }
 
     // a file of NextN layers alone can leave its token embedding and LM head to the target model it drafts for:
@@ -466,6 +461,11 @@ llama_context::llama_context(
     const auto & hparams = model.hparams;
 
     static_cast<llama_memory_cparams &>(cparams) = llama_cparams_memory_shape(model, params);
+
+    if ((model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) &&
+            (model.tok_embd == nullptr || model.output == nullptr) && cparams.ctx_other == nullptr) {
+        throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+    }
 
     // planning the memory does not need ctx_other, building the graphs does
     if (llama_model_borrows_head(model, params.ctx_type)) {
