@@ -1587,6 +1587,8 @@ static bool ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
     ggml_backend_sched_ctxs_reset(sched);
 
     graph->uid = ggml_graph_next_uid();
+    // the rewrite callback can change the nodes of a reused graph without a reset
+    graph->visited_hash_set.generation = ggml_graph_next_uid();
 
     if (sched->has_caller_alloc && !sched->caller_alloc.place(sched, graph, sched->caller_alloc.user_data)) {
         GGML_LOG_ERROR("%s: the caller allocator failed to place the graph\n", __func__);
