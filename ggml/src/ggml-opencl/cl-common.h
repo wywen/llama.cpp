@@ -581,6 +581,7 @@ struct ggml_opencl_fa_kernels {
     std::map<std::pair<int, int>, cl_kernel> v_transpose_f16;
     cl_kernel kernel_fa_decompose_soft_max_4_f16 = nullptr;
     cl_kernel kernel_fa_decompose_scale_rows_f32 = nullptr;
+    bool p8_kernels_attempted = false;
     cl_kernel kernel_mul_mm_f16_f32_kq_p8 = nullptr;
     cl_kernel kernel_mul_mm_q8_f32_kqv = nullptr;
     cl_kernel kernel_fa_p8_fixup = nullptr;
@@ -1061,6 +1062,8 @@ struct ggml_backend_opencl_context {
         for (cl_kernel kernel : {
                 mul_mat.kernel_gemv_f32_f32_mcr,
                 mul.kernel_mul_mat_scale,
+                fill.kernel_fill,
+                fill.kernel_fill_f16,
                 xielu.kernel_xielu_f32,
                 xielu.kernel_xielu_f16,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
