@@ -426,6 +426,13 @@ extern "C" {
             ggml_backend_sched_t sched, int split_id, int first,
             ggml_backend_t backend, struct ggml_cgraph * graph, void * user_data);
 
+    // Callback that runs the splits of a graph in place of the scheduler's split loop. The scheduler calls it once per
+    // graph compute, after the graph compute callback, when it has no eval callback and no pipeline parallelism.
+    // Return true with the compute's status in `status`, or false to leave the splits to the scheduler's loop.
+    // The callback runs the loop's steps with the ggml_backend_sched_split_* functions below, and reports the first
+    // split's submission with ggml_backend_sched_graph_submitted.
+    typedef bool (*ggml_backend_sched_graph_run_callback)(ggml_backend_sched_t sched, enum ggml_status * status, void * user_data);
+
     // Callback once per allocated graph, after every tensor has its address and before the inputs are set
     // returning false fails ggml_backend_sched_alloc_graph
     // a graph that is computed again without ggml_backend_sched_alloc_graph needs ggml_backend_sched_prepare_graph
@@ -514,6 +521,24 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_graph_submit_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_submit_callback callback, void * user_data);
     // NULL computes each split with ggml_backend_graph_compute_async (the default)
     GGML_API void                 ggml_backend_sched_set_split_compute_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_compute_callback callback, void * user_data);
+    // NULL runs the splits with the scheduler's loop (the default)
+    GGML_API void                 ggml_backend_sched_set_graph_run_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_run_callback callback, void * user_data);
+
+    // The steps of the split loop, for a graph run callback. The loop takes the splits in order, and for each one:
+    // begin, the copies that are not host weights, a synchronize of the split backend if one of them reads host
+    // memory later, prefetch, the host weight copies, then the compute.
+    GGML_API ggml_backend_t       ggml_backend_sched_get_split_backend(ggml_backend_sched_t sched, int split_id);
+    GGML_API struct ggml_cgraph * ggml_backend_sched_get_split_graph(ggml_backend_sched_t sched, int split_id);
+    // How many inputs of the split the loop copies: its host weights, or the others
+    GGML_API int                  ggml_backend_sched_split_n_copies(ggml_backend_sched_t sched, int split_id, bool host_weights);
+    // Waits for the backend of the split before, if the split has no input and runs on another backend
+    GGML_API void                 ggml_backend_sched_split_begin(ggml_backend_sched_t sched, int split_id);
+    // Copies the input of the split whose copy on the split backend is `copy`. Returns false if the split has no such
+    // input to copy. `host_read_pending` is set if the copy reads host memory later, see ggml_backend_sched_split_begin
+    GGML_API bool                 ggml_backend_sched_split_copy(ggml_backend_sched_t sched, int split_id, const struct ggml_tensor * copy, bool * host_read_pending);
+    GGML_API void                 ggml_backend_sched_split_prefetch(ggml_backend_sched_t sched, int split_id);
+    // Calls the graph submit callback, if one is set
+    GGML_API void                 ggml_backend_sched_graph_submitted(ggml_backend_sched_t sched, enum ggml_status status);
     GGML_API void                 ggml_backend_sched_set_graph_prepare_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_prepare_callback callback, void * user_data);
     GGML_API void                 ggml_backend_sched_set_graph_rewrite_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_rewrite_callback callback, void * user_data);
 
