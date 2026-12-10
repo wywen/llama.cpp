@@ -2477,8 +2477,9 @@ static enum ggml_status ggml_backend_sched_compute_graph(ggml_backend_sched_t sc
 }
 
 // true if the split loop copies `input`: its host weights last, see ggml_backend_sched_compute_splits
-static bool ggml_backend_sched_copies_input(ggml_backend_sched_t sched, struct ggml_tensor * input, bool host_weights) {
-    return ggml_backend_sched_is_host_weight(input) == host_weights && sched->hv_tensor_requires_copy[hash_id(input)];
+static bool ggml_backend_sched_copies_input(ggml_backend_sched_t sched, struct ggml_tensor * input, enum ggml_backend_sched_input_kind kind) {
+    const bool host_weight = kind == GGML_BACKEND_SCHED_INPUT_HOST_WEIGHT;
+    return ggml_backend_sched_is_host_weight(input) == host_weight && sched->hv_tensor_requires_copy[hash_id(input)];
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
@@ -2519,7 +2520,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
-            if (ggml_backend_sched_copies_input(sched, input, false)) {
+            if (ggml_backend_sched_copies_input(sched, input, GGML_BACKEND_SCHED_INPUT_OTHER)) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
             }
         }
@@ -2532,7 +2533,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         ggml_backend_sched_prefetch_inputs(sched, split_id);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
-            if (ggml_backend_sched_copies_input(sched, input, true)) {
+            if (ggml_backend_sched_copies_input(sched, input, GGML_BACKEND_SCHED_INPUT_HOST_WEIGHT)) {
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
@@ -3123,13 +3124,13 @@ ggml_backend_t ggml_backend_sched_get_split_backend(ggml_backend_sched_t sched, 
     return sched->backends[sched->splits[split_id].backend_id];
 }
 
-int ggml_backend_sched_split_n_copies(ggml_backend_sched_t sched, int split_id, bool host_weights) {
+int ggml_backend_sched_split_n_copies(ggml_backend_sched_t sched, int split_id, enum ggml_backend_sched_input_kind kind) {
     GGML_ASSERT(sched);
     GGML_ASSERT(split_id >= 0 && split_id < sched->n_splits);
     const struct ggml_backend_sched_split * split = &sched->splits[split_id];
     int n = 0;
     for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-        n += ggml_backend_sched_copies_input(sched, split->inputs[input_id], host_weights) ? 1 : 0;
+        n += ggml_backend_sched_copies_input(sched, split->inputs[input_id], kind) ? 1 : 0;
     }
     return n;
 }
