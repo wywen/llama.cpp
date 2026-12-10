@@ -3450,7 +3450,11 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
 // returns the n_kv_max hint if the sparse path is available for this op, or 0 otherwise
 // the mask (src[3]) remains the single source of truth: finite entries are the valid KV positions,
 // n_kv_max is only an upper bound on their number per mask row, used to size the index lists
-static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) {
+// the largest n_kv_max the sparse path takes; it bounds the size of the index lists
+#define OP_FLASH_ATTN_EXT_SPARSE_N_KV_MAX 4096
+
+// the op's n_kv_max when the sparse path supports the op at that n_kv_max or any smaller one, else 0
+static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse_eligible(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     // K/V row lists are handled by the dense kernels, not by the sparse path
@@ -3467,11 +3471,6 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
 
     // the sparse indices are gathered from the mask
     if (!op->src[3]) {
-        return 0;
-    }
-
-    // bound the size of the index lists
-    if (n_kv_max > 4096) {
         return 0;
     }
 
@@ -3512,6 +3511,12 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
     }
 
     return n_kv_max;
+}
+
+static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) {
+    const int n_kv_max = ggml_metal_op_flash_attn_ext_n_kv_max_sparse_eligible(op);
+
+    return n_kv_max > OP_FLASH_ATTN_EXT_SPARSE_N_KV_MAX ? 0 : n_kv_max;
 }
 
 // in some models (e.g. MLA-based), V is a view of K (the first ne20 elements of each K row);
@@ -3752,7 +3757,9 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
 
     GGML_TENSOR_LOCALS( int32_t, ne3, op->src[3], ne);
 
-    const int n_kv_max = ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
+    // an op past the bound runs dense, but its graph at a shorter KV takes the sparse path;
+    // reserve the lists at the bound so that the longest graph's buffer covers the shorter ones
+    const int n_kv_max = std::min(ggml_metal_op_flash_attn_ext_n_kv_max_sparse_eligible(op), OP_FLASH_ATTN_EXT_SPARSE_N_KV_MAX);
 
     if (n_kv_max <= 0) {
         return 0;
