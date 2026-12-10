@@ -2470,7 +2470,7 @@ static void ggml_backend_sched_wait_prev_backend(ggml_backend_sched_t sched, int
 }
 
 // true if the split loop copies `input`: its host weights last, see ggml_backend_sched_compute_splits
-static bool ggml_backend_sched_copies_input(ggml_backend_sched_t sched, const struct ggml_tensor * input, bool host_weights) {
+static bool ggml_backend_sched_copies_input(ggml_backend_sched_t sched, struct ggml_tensor * input, bool host_weights) {
     return ggml_backend_sched_is_host_weight(input) == host_weights && sched->hv_tensor_requires_copy[hash_id(input)];
 }
 
