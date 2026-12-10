@@ -4,6 +4,13 @@
 //   - the range of a claimed tensor is not kept mapped, and loading still reaches its end: the claimed bytes are not
 //     among the bytes that loading reports progress over
 //   - bad claims are refused, and the MoE cache is refused with tensors claimed with no data
+// and the buffer types whose tensors the caller fills (llama_model_params.alloc_only_bufts), on a device whose buffers
+// have no access, so that any read or write of their data faults:
+//   - without mmap, the tensors placed there are allocated and never read, the other tensors hold the file's bytes,
+//     the token embeddings duplicated as the output there are apart from the loaded ones, the load reaches its end
+//     also when every tensor is alloc-only, and no file is mapped
+//   - with mlock, the alloc-only buffers are not locked; with mmap, the weights only they hold are unmapped
+//   - bad lists are refused
 //
 // the models are the MoE models written by test-llama-archs (-o <dir>)
 
@@ -16,6 +23,8 @@
 
 // the test checks whether the model has tensors claimed with no data
 #include "../src/llama-model.h"
+// the alloc-only buffer type and its device
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -30,7 +39,20 @@
 
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#endif
+
+#ifdef __APPLE__
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
+
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#include <fstream>
+#include <sstream>
 #endif
 
 static std::string g_log;
@@ -85,8 +107,8 @@ static const file_tensor * find(const std::vector<file_tensor> & tensors, const 
     return nullptr;
 }
 
-// writes the model at path without the tensor 'removed', and with a copy of its data named 'extra', which the model
-// does not use
+// writes the model at path without the tensor 'removed', and, if 'extra' is set, with a copy of its data named 'extra',
+// which the model does not use
 static void write_derived(const std::string & path, const std::string & removed, const char * extra, const std::string & out) {
     ggml_context * data = nullptr;
     gguf_context_ptr src(gguf_init_from_file(path.c_str(), { /*.no_alloc =*/ false, /*.ctx =*/ &data }));
@@ -106,10 +128,12 @@ static void write_derived(const std::string & path, const std::string & removed,
 
     const ggml_tensor * rm = ggml_get_tensor(data, removed.c_str());
     ggml_context_ptr extra_ctx(ggml_init({ /*.mem_size =*/ ggml_tensor_overhead() + ggml_nbytes(rm) + 1024, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false }));
-    ggml_tensor * t_extra = ggml_dup_tensor(extra_ctx.get(), rm);
-    memcpy(t_extra->data, rm->data, ggml_nbytes(rm));
-    ggml_set_name(t_extra, extra);
-    gguf_add_tensor(dst.get(), t_extra);
+    if (extra != nullptr) {
+        ggml_tensor * t_extra = ggml_dup_tensor(extra_ctx.get(), rm);
+        memcpy(t_extra->data, rm->data, ggml_nbytes(rm));
+        ggml_set_name(t_extra, extra);
+        gguf_add_tensor(dst.get(), t_extra);
+    }
 
     if (!gguf_write_to_file(dst.get(), out.c_str(), false)) {
         throw std::runtime_error("failed to write " + out);
@@ -366,6 +390,533 @@ static void test_model(const std::string & dir, const std::string & name, checke
     }
 }
 
+#ifndef _WIN32
+//
+// the alloc-only buffer type: host memory with no access, on a device of its own that takes every op, as a GPU whose
+// weights the caller fills would
+//
+
+// map the buffers read-write (untouched) in place of no access, to see whether llama locks them
+static bool g_alloc_only_rw = false;
+
+static std::vector<std::pair<void *, size_t>> g_alloc_only_buffers;
+
+[[noreturn]] static void alloc_only_abort(const char * what) {
+    fprintf(stderr, "llama touched the data of an alloc-only buffer: %s\n", what);
+    abort();
+}
+
+static void alloc_only_free_buffer(ggml_backend_buffer_t buf) {
+    munmap(buf->context, buf->size);
+    g_alloc_only_buffers.erase(std::remove(g_alloc_only_buffers.begin(), g_alloc_only_buffers.end(), std::make_pair(buf->context, buf->size)),
+        g_alloc_only_buffers.end());
+}
+
+static void * alloc_only_get_base(ggml_backend_buffer_t buf) {
+    return buf->context;
+}
+
+[[noreturn]] static void alloc_only_memset_tensor(ggml_backend_buffer_t, ggml_tensor *, uint8_t, size_t, size_t) {
+    alloc_only_abort("memset_tensor");
+}
+
+[[noreturn]] static void alloc_only_set_tensor(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) {
+    alloc_only_abort("set_tensor");
+}
+
+[[noreturn]] static void alloc_only_get_tensor(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t) {
+    alloc_only_abort("get_tensor");
+}
+
+static bool alloc_only_cpy_tensor(ggml_backend_buffer_t, const ggml_tensor *, ggml_tensor *) {
+    alloc_only_abort("cpy_tensor");
+}
+
+[[noreturn]] static void alloc_only_clear(ggml_backend_buffer_t, uint8_t) {
+    alloc_only_abort("clear");
+}
+
+static const ggml_backend_buffer_i alloc_only_buffer_i = {
+    /* .free_buffer   = */ alloc_only_free_buffer,
+    /* .get_base      = */ alloc_only_get_base,
+    /* .init_tensor   = */ nullptr,
+    /* .memset_tensor = */ alloc_only_memset_tensor,
+    /* .set_tensor    = */ alloc_only_set_tensor,
+    /* .get_tensor    = */ alloc_only_get_tensor,
+    /* .set_tensor_2d = */ nullptr,
+    /* .get_tensor_2d = */ nullptr,
+    /* .cpy_tensor    = */ alloc_only_cpy_tensor,
+    /* .clear         = */ alloc_only_clear,
+    /* .reset         = */ nullptr,
+    /* .set_tensor_n  = */ nullptr,
+    /* .get_tensor_n  = */ nullptr,
+    /* .cpy_tensor_n  = */ nullptr,
+};
+
+static const char * alloc_only_buft_name(ggml_backend_buffer_type_t) {
+    return "AllocOnlyTest";
+}
+
+static ggml_backend_buffer_t alloc_only_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    size = (size + page - 1)/page*page;
+    void * p = mmap(nullptr, size, g_alloc_only_rw ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) {
+        return nullptr;
+    }
+    g_alloc_only_buffers.emplace_back(p, size);
+    return ggml_backend_buffer_init(buft, alloc_only_buffer_i, p, size);
+}
+
+static size_t alloc_only_get_alignment(ggml_backend_buffer_type_t) {
+    return 64;
+}
+
+// a host type: without mmap, llama would read a loaded tensor straight into its data
+static bool alloc_only_is_host(ggml_backend_buffer_type_t) {
+    return true;
+}
+
+// its device is set once the device is defined, see test_alloc_only
+static ggml_backend_buffer_type g_alloc_only_buft = {
+    /* .iface   = */ {
+        /* .get_name         = */ alloc_only_buft_name,
+        /* .alloc_buffer     = */ alloc_only_alloc_buffer,
+        /* .alloc_buffer_n   = */ nullptr,
+        /* .get_alignment    = */ alloc_only_get_alignment,
+        /* .get_max_size     = */ nullptr,
+        /* .get_alloc_size   = */ nullptr,
+        /* .get_alloc_size_n = */ nullptr,
+        /* .is_host          = */ alloc_only_is_host,
+    },
+    /* .device  = */ nullptr,
+    /* .context = */ nullptr,
+};
+
+static const char * alloc_only_dev_name(ggml_backend_dev_t) {
+    return "AllocOnlyTest";
+}
+
+static void alloc_only_dev_memory(ggml_backend_dev_t, size_t * free, size_t * total) {
+    *free  = (size_t) 1 << 40;
+    *total = (size_t) 1 << 40;
+}
+
+static enum ggml_backend_dev_type alloc_only_dev_type(ggml_backend_dev_t) {
+    return GGML_BACKEND_DEVICE_TYPE_GPU;
+}
+
+static void alloc_only_dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+    memset(props, 0, sizeof(*props));
+    props->name        = alloc_only_dev_name(dev);
+    props->description = alloc_only_dev_name(dev);
+    alloc_only_dev_memory(dev, &props->memory_free, &props->memory_total);
+    props->type        = GGML_BACKEND_DEVICE_TYPE_GPU;
+}
+
+static ggml_backend_buffer_type_t alloc_only_dev_buft(ggml_backend_dev_t) {
+    return &g_alloc_only_buft;
+}
+
+static bool alloc_only_dev_supports_op(ggml_backend_dev_t, const ggml_tensor *) {
+    return true;
+}
+
+static bool alloc_only_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
+    return buft == &g_alloc_only_buft;
+}
+
+static size_t alloc_only_reg_dev_count(ggml_backend_reg_t) {
+    return 1;
+}
+
+// the context is the device, set with the type's
+static ggml_backend_dev_t alloc_only_reg_dev(ggml_backend_reg_t reg, size_t) {
+    return (ggml_backend_dev_t) reg->context;
+}
+
+static void * alloc_only_reg_proc_address(ggml_backend_reg_t, const char *) {
+    return nullptr;
+}
+
+static ggml_backend_reg g_alloc_only_reg = {
+    /* .api_version = */ GGML_BACKEND_API_VERSION,
+    /* .iface       = */ {
+        /* .get_name         = */ [](ggml_backend_reg_t) { return "AllocOnlyTest"; },
+        /* .get_device_count = */ alloc_only_reg_dev_count,
+        /* .get_device       = */ alloc_only_reg_dev,
+        /* .get_proc_address = */ alloc_only_reg_proc_address,
+    },
+    /* .context     = */ nullptr,
+};
+
+static ggml_backend_device g_alloc_only_dev = {
+    /* .iface   = */ {
+        /* .get_name             = */ alloc_only_dev_name,
+        /* .get_description      = */ alloc_only_dev_name,
+        /* .get_memory           = */ alloc_only_dev_memory,
+        /* .get_type             = */ alloc_only_dev_type,
+        /* .get_props            = */ alloc_only_dev_props,
+        /* .init_backend         = */ nullptr,
+        /* .get_buffer_type      = */ alloc_only_dev_buft,
+        /* .get_host_buffer_type = */ nullptr,
+        /* .buffer_from_host_ptr = */ nullptr,
+        /* .supports_op          = */ alloc_only_dev_supports_op,
+        /* .supports_buft        = */ alloc_only_dev_supports_buft,
+        /* .offload_op           = */ nullptr,
+        /* .event_new            = */ nullptr,
+        /* .event_free           = */ nullptr,
+        /* .event_synchronize    = */ nullptr,
+        /* .add_custom_op        = */ nullptr,
+    },
+    /* .reg     = */ &g_alloc_only_reg,
+    /* .context = */ nullptr,
+};
+
+static ggml_backend_buffer_type_t buft_of(const ggml_tensor * t) {
+    return t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
+}
+
+// whether the process maps the file at path; -1 where the test cannot tell
+static int maps_file(const std::string & path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) {
+        return -1;
+    }
+#if defined(__APPLE__)
+    uint64_t addr = 0;
+    for (;;) {
+        proc_regionwithpathinfo info;
+        // the region at addr, or the next one after it
+        if (proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, addr, &info, sizeof(info)) != (int) sizeof(info)) {
+            return 0;
+        }
+        if (info.prp_vip.vip_vi.vi_stat.vst_ino == st.st_ino && (dev_t) info.prp_vip.vip_vi.vi_stat.vst_dev == st.st_dev) {
+            return 1;
+        }
+        addr = info.prp_prinfo.pri_address + info.prp_prinfo.pri_size;
+    }
+#elif defined(__linux__)
+    std::ifstream maps("/proc/self/maps");
+    if (!maps) {
+        return -1;
+    }
+    std::string line;
+    while (std::getline(maps, line)) {
+        std::istringstream fields(line);
+        std::string range, perms, offs, dev;
+        unsigned long long inode = 0;
+        if (fields >> range >> perms >> offs >> dev >> inode && inode == (unsigned long long) st.st_ino) {
+            unsigned int major = 0, minor = 0;
+            if (sscanf(dev.c_str(), "%x:%x", &major, &minor) == 2 && makedev(major, minor) == st.st_dev) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+// whether the page that holds p is wired (locked); -1 where the test cannot tell
+static int is_wired(const void * p) {
+#if defined(__APPLE__)
+    mach_vm_address_t addr  = (mach_vm_address_t) p;
+    mach_vm_size_t    size  = 0;
+    natural_t         depth = 0;
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (mach_vm_region_recurse(mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t) &info, &count) != KERN_SUCCESS ||
+            addr > (mach_vm_address_t) p) {
+        return -1;
+    }
+    return info.user_wired_count > 0 ? 1 : 0;
+#elif defined(__linux__)
+    std::ifstream smaps("/proc/self/smaps");
+    if (!smaps) {
+        return -1;
+    }
+    const uintptr_t a = (uintptr_t) p;
+    bool in_region = false;
+    std::string line;
+    while (std::getline(smaps, line)) {
+        unsigned long long first = 0, last = 0;
+        if (sscanf(line.c_str(), "%llx-%llx ", &first, &last) == 2 && line.find(':') > line.find(' ')) {
+            in_region = first <= a && a < last;
+        } else if (in_region && line.rfind("Locked:", 0) == 0) {
+            unsigned long long kb = 0;
+            sscanf(line.c_str() + 7, "%llu", &kb);
+            return kb > 0 ? 1 : 0;
+        }
+    }
+    return -1;
+#else
+    GGML_UNUSED(p);
+    return -1;
+#endif
+}
+
+static bool holds_file_bytes(const std::string & path, const file_tensor & ft, const ggml_tensor * t) {
+    if (t->data == nullptr || !ggml_backend_buffer_is_host(t->buffer) || ggml_nbytes(t) != ft.nbytes) {
+        return false;
+    }
+    std::vector<uint8_t> bytes(ft.nbytes);
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    const bool ok = fseek(f, (long) ft.offs, SEEK_SET) == 0 && fread(bytes.data(), 1, ft.nbytes, f) == ft.nbytes;
+    fclose(f);
+    return ok && memcmp(bytes.data(), t->data, ft.nbytes) == 0;
+}
+
+static void check_maps_no_file(const std::string & path, const std::string & label, checker & check) {
+    const int mapped = maps_file(path);
+    if (mapped < 0) {
+        printf("  %-100s SKIP\n", (label + ": the test cannot see the mapped files on this platform").c_str());
+        return;
+    }
+    check(mapped == 0, label + ": the model file is not mapped");
+}
+
+static void test_alloc_only(const std::string & dir, const std::string & name, checker & check) {
+    const std::string src  = dir + "/" + name;
+    const std::string stem = std::filesystem::path(src).stem().string() + " (alloc-only)";
+    printf("%s\n", stem.c_str());
+
+    g_alloc_only_buft.device  = &g_alloc_only_dev;
+    g_alloc_only_reg.context  = &g_alloc_only_dev;
+
+    // without an output weight, the model creates the token embeddings again as the output, on the device
+    std::string path = src;
+    if (find(read_file_tensors(src), "output.weight") != nullptr) {
+        path = dir + "/" + std::filesystem::path(src).stem().string() + "-tied.gguf";
+        write_derived(src, "output.weight", nullptr, path);
+    }
+    const std::vector<file_tensor> tensors = read_file_tensors(path);
+
+    ggml_backend_dev_t devices[] = { &g_alloc_only_dev, nullptr };
+    ggml_backend_buffer_type_t alloc_only[] = { &g_alloc_only_buft };
+
+    // the input layer on the CPU, the other layers on the device
+    const auto on_device = [&](llama_load_mode mode) {
+        return [&, mode](llama_model_params & p) {
+            p.devices            = devices;
+            p.n_gpu_layers       = 999;
+            p.load_mode          = mode;
+            p.lazy_mode          = LLAMA_LAZY_MODE_OFF;
+            p.use_extra_bufts    = false;
+            p.alloc_only_bufts   = alloc_only;
+            p.n_alloc_only_bufts = 1;
+        };
+    };
+
+    // the instances that the model places in the alloc-only type, and the others
+    struct placement {
+        std::vector<const ggml_tensor *> alloc_only;
+        std::vector<const ggml_tensor *> loaded;
+    };
+    const auto place = [](const llama_model * model) {
+        placement res;
+        for (const auto & [_, t] : model->tensors_by_name) {
+            (buft_of(t) == &g_alloc_only_buft ? res.alloc_only : res.loaded).push_back(t);
+        }
+        return res;
+    };
+    const auto all_allocated = [](const std::vector<const ggml_tensor *> & ts) {
+        return std::all_of(ts.begin(), ts.end(), [](const ggml_tensor * t) { return t->buffer != nullptr && t->data != nullptr; });
+    };
+
+    // without mmap: the other layers alloc-only, the input layer read from the file
+    {
+        load_result res;
+        load_model(res, path, on_device(LLAMA_LOAD_MODE_NONE));
+        check((bool) res.model, stem + ": loads without mmap with the device's buffer type alloc-only");
+        if (!res.model) {
+            fprintf(stderr, "%s", g_log.c_str());
+            return;
+        }
+        const placement pl = place(res.model.get());
+        check(!pl.alloc_only.empty() && all_allocated(pl.alloc_only),
+            stem + ": the " + std::to_string(pl.alloc_only.size()) + " tensors in the alloc-only type each have a buffer and data");
+
+        size_t n_file = 0;
+        bool   loaded = !pl.loaded.empty();
+        for (const ggml_tensor * t : pl.loaded) {
+            const file_tensor * ft = find(tensors, ggml_get_name(t));
+            if (ft != nullptr) {
+                loaded = loaded && holds_file_bytes(path, *ft, t);
+                n_file++;
+            }
+        }
+        check(loaded && n_file > 0, stem + ": the " + std::to_string(n_file) + " other tensors of the files hold the file's bytes");
+
+        const llama_model * m = res.model.get();
+        const file_tensor * embd = find(tensors, "token_embd.weight");
+        check(m->tok_embd != nullptr && m->output != nullptr && m->tok_embd != m->output && embd != nullptr &&
+                buft_of(m->output) == &g_alloc_only_buft && buft_of(m->tok_embd) != &g_alloc_only_buft &&
+                holds_file_bytes(path, *embd, m->tok_embd),
+            stem + ": the token embeddings duplicated as the output are alloc-only, and the CPU instance holds the file's bytes");
+        check(loads_to_the_end(res), stem + ": the load reaches its end without the alloc-only bytes");
+        check_maps_no_file(path, stem, check);
+    }
+
+    // without mmap: every tensor alloc-only, so the load reads no byte
+    {
+        const llama_model_tensor_buft_override all[] = { { ".", &g_alloc_only_buft }, { nullptr, nullptr } };
+        load_result res;
+        load_model(res, path, [&](llama_model_params & p) {
+            on_device(LLAMA_LOAD_MODE_NONE)(p);
+            p.tensor_buft_overrides = all;
+        });
+        check((bool) res.model, stem + ": loads without mmap with every tensor alloc-only");
+        if (res.model) {
+            const placement pl = place(res.model.get());
+            check(pl.loaded.empty() && all_allocated(pl.alloc_only), stem + ": every tensor is in the alloc-only type, with a buffer and data");
+            check(loads_to_the_end(res), stem + ": the load reaches its end with no byte to read");
+            check_maps_no_file(path, stem + " (every tensor)", check);
+        } else {
+            fprintf(stderr, "%s", g_log.c_str());
+        }
+    }
+
+    // locked without mmap: the alloc-only buffers are not locked; a lock would fault on the no-access pages
+    {
+        load_result res;
+        load_model(res, path, on_device(LLAMA_LOAD_MODE_MLOCK));
+        check((bool) res.model && loads_to_the_end(res), stem + ": loads locked without mmap, with no-access alloc-only buffers");
+
+        res.model.reset();
+        g_alloc_only_rw = true;
+        load_model(res, path, on_device(LLAMA_LOAD_MODE_MLOCK));
+        g_alloc_only_rw = false;
+        if (res.model) {
+            const int embd_wired = is_wired(res.model->tok_embd->data);
+            if (embd_wired < 0) {
+                printf("  %-100s SKIP\n", (stem + ": the test cannot see locked pages on this platform").c_str());
+            } else {
+                check(embd_wired == 1, stem + ": the loaded CPU tensors are locked");
+                bool wired = false;
+                for (const auto & [p, size] : g_alloc_only_buffers) {
+                    wired = wired || is_wired(p) != 0;
+                }
+                check(!g_alloc_only_buffers.empty() && !wired,
+                    stem + ": the " + std::to_string(g_alloc_only_buffers.size()) + " alloc-only buffers are not locked");
+            }
+        } else {
+            check(false, stem + ": loads locked without mmap, with read-write alloc-only buffers");
+            fprintf(stderr, "%s", g_log.c_str());
+        }
+    }
+
+    // mapped and locked: the input layer is wrapped in the mapping, and the weights that only alloc-only tensors hold are
+    // unmapped after the load
+    {
+        load_result res;
+        load_model(res, path, on_device(LLAMA_LOAD_MODE_MMAP_MLOCK));
+        check((bool) res.model && loads_to_the_end(res), stem + ": loads mapped and locked with the device's buffer type alloc-only");
+        if (res.model) {
+            const int mapped = maps_file(path);
+            if (mapped >= 0) {
+                check(mapped == 1, stem + ": the model file is mapped, as the test sees it");
+            }
+
+            const placement pl = place(res.model.get());
+            std::vector<const file_tensor *> unread;
+            for (const auto & ft : tensors) {
+                const bool is_loaded = std::any_of(pl.loaded.begin(), pl.loaded.end(), [&](const ggml_tensor * t) { return ft.name == ggml_get_name(t); });
+                if (!is_loaded) {
+                    unread.push_back(&ft);
+                }
+            }
+            check_unmapped(res.model.get(), *find(tensors, "token_embd.weight"), unread, stem, check);
+        } else {
+            fprintf(stderr, "%s", g_log.c_str());
+        }
+    }
+
+    // bad lists
+    {
+        const ggml_backend_buffer_type_t null_entry[] = { nullptr };
+        const ggml_backend_buffer_type_t twice[]      = { &g_alloc_only_buft, &g_alloc_only_buft };
+        const auto with = [&](const ggml_backend_buffer_type_t * bufts, size_t n) {
+            return [&, bufts, n](llama_model_params & p) {
+                on_device(LLAMA_LOAD_MODE_NONE)(p);
+                p.alloc_only_bufts   = bufts;
+                p.n_alloc_only_bufts = n;
+            };
+        };
+        check(refused(path, with(null_entry, 1), "alloc-only buffer type 0 is null"), stem + ": a null alloc-only buffer type is refused");
+        check(refused(path, with(twice, 2), "is listed twice"), stem + ": an alloc-only buffer type listed twice is refused");
+        check(refused(path, with(nullptr, 1), "the list is null"), stem + ": a null list of alloc-only buffer types is refused");
+    }
+
+    if (path != src) {
+        std::filesystem::remove(path);
+    }
+}
+#endif
+
+// a per-layer token embedding table and its scale in an alloc-only buffer: llama reads the scale from the file
+static void test_alloc_only_scale(const std::string & dir, checker & check) {
+    const std::string src  = dir + "/qwen4exp-moe.gguf";
+    const std::string path = dir + "/qwen4exp-moe-ple-scale.gguf";
+    printf("qwen4exp-moe (alloc-only per-layer scale)\n");
+
+    g_alloc_only_buft.device = &g_alloc_only_dev;
+    g_alloc_only_reg.context = &g_alloc_only_dev;
+
+    {
+        ggml_context * data = nullptr;
+        gguf_context_ptr in(gguf_init_from_file(src.c_str(), { /*.no_alloc =*/ false, /*.ctx =*/ &data }));
+        if (!in) {
+            throw std::runtime_error("failed to read " + src);
+        }
+        ggml_context_ptr data_ptr(data);
+        gguf_context_ptr out(gguf_init_empty());
+        gguf_set_kv(out.get(), in.get());
+        for (int64_t i = 0; i < gguf_get_n_tensors(in.get()); ++i) {
+            gguf_add_tensor(out.get(), ggml_get_tensor(data, gguf_get_tensor_name(in.get(), i)));
+        }
+        ggml_context_ptr scale_ctx(ggml_init({ /*.mem_size =*/ ggml_tensor_overhead() + 64, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false }));
+        ggml_tensor * scale = ggml_new_tensor_1d(scale_ctx.get(), GGML_TYPE_F32, 1);
+        ggml_set_name(scale, "per_layer_token_embd.scale");
+        *(float *) scale->data = 0.375f;
+        gguf_add_tensor(out.get(), scale);
+        if (!gguf_write_to_file(out.get(), path.c_str(), false)) {
+            throw std::runtime_error("failed to write " + path);
+        }
+    }
+
+    ggml_backend_dev_t devices[] = { &g_alloc_only_dev, nullptr };
+    ggml_backend_buffer_type_t alloc_only[] = { &g_alloc_only_buft };
+    const llama_model_tensor_buft_override overrides[] = {
+        { "^per_layer_token_embd\\.", &g_alloc_only_buft },
+        { nullptr, nullptr },
+    };
+    load_result res;
+    load_model(res, path, [&](llama_model_params & p) {
+        p.devices               = devices;
+        p.n_gpu_layers          = 999;
+        p.load_mode             = LLAMA_LOAD_MODE_NONE;
+        p.lazy_mode             = LLAMA_LAZY_MODE_OFF;
+        p.use_extra_bufts       = false;
+        p.alloc_only_bufts      = alloc_only;
+        p.n_alloc_only_bufts    = 1;
+        p.tensor_buft_overrides = overrides;
+    });
+    check(res.model != nullptr, "qwen4exp-moe: loads with its per-layer table and scale alloc-only");
+    if (res.model) {
+        const ggml_tensor * s = res.model->per_layer_tok_embd_s;
+        check(s != nullptr && s->buffer != nullptr && ggml_backend_buffer_get_type(s->buffer) == &g_alloc_only_buft,
+            "qwen4exp-moe: the per-layer scale is placed in the alloc-only type");
+        check(res.model->per_layer_tok_embd_scale == 0.375f, "qwen4exp-moe: the per-layer scale is read from the file");
+    }
+    res.model.reset();
+    std::filesystem::remove(path);
+}
+
 int main(int argc, char ** argv) {
     std::string dir_models;
     if (argc == 3 && strcmp(argv[1], "--models") == 0) {
@@ -392,11 +943,22 @@ int main(int argc, char ** argv) {
                 throw std::runtime_error("missing " + dir_models + "/" + name);
             }
             test_model(dir_models, name, check);
+#ifndef _WIN32
+            test_alloc_only(dir_models, name, check);
+#endif
         } catch (const std::exception & e) {
             fprintf(stderr, "%s: %s\n", name, e.what());
             check(false, std::string(name) + ": runs");
         }
     }
+#ifndef _WIN32
+    try {
+        test_alloc_only_scale(dir_models, check);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "qwen4exp-moe: %s\n", e.what());
+        check(false, "qwen4exp-moe (alloc-only per-layer scale): runs");
+    }
+#endif
 
     llama_backend_free();
     printf("%s\n", check.n_fail == 0 ? "OK" : "FAIL");
