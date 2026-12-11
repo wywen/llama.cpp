@@ -6,8 +6,10 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 static thread_local llama_memory_alloc_recorder * memory_alloc_recorder = nullptr;
+static thread_local llama_memory_buft_params      memory_buft_params;
 
 llama_memory_alloc_recorder::llama_memory_alloc_recorder(llama_memory_alloc_mode mode) :
     mode(mode), outer(memory_alloc_recorder) {
@@ -35,6 +37,23 @@ static int32_t llama_memory_tensor_layer(const char * name) {
     }
 
     return (int32_t) il;
+}
+
+// renumbers each tensor named for a layer (<name>_l<il>) by the scope's layer_name_base, before allocation, so that the
+// buffer type and the plan see the numbers the context's graphs name
+static void llama_memory_rebase_tensor_names(ggml_context * ctx, uint32_t base) {
+    if (base == 0) {
+        return;
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        const std::string name = ggml_get_name(t);
+        const int32_t il = llama_memory_tensor_layer(name.c_str());
+        if (il < 0) {
+            continue;
+        }
+        const size_t sep = name.rfind('_');
+        ggml_format_name(t, "%s_l%u", name.substr(0, sep).c_str(), (uint32_t) il + base);
+    }
 }
 
 static std::vector<llama_memory_plan_tensor> llama_memory_storage_tensors(ggml_context * ctx) {
@@ -66,6 +85,8 @@ ggml_backend_buffer_ptr llama_memory_alloc_buffer(
         bool                            no_alloc,
         llama_memory_plan_buffer_kind   kind,
         const char                    * name) {
+    llama_memory_rebase_tensor_names(ctx, memory_buft_params.layer_name_base);
+
     llama_memory_alloc_recorder * recorder = memory_alloc_recorder;
     if (recorder == nullptr) {
         return llama_memory_bufs::alloc_buf(ctx, buft, no_alloc, name);
@@ -87,7 +108,6 @@ ggml_backend_buffer_ptr llama_memory_alloc_buffer(
     return buf;
 }
 
-static thread_local llama_memory_buft_params memory_buft_params;
 
 llama_memory_buft_scope::llama_memory_buft_scope(const llama_memory_buft_params & params) : outer(memory_buft_params) {
     memory_buft_params = params;
@@ -107,6 +127,7 @@ ggml_backend_buffer_type_t llama_memory_buft(
     if (params.buft == nullptr) {
         return buft;
     }
-    ggml_backend_buffer_type_t res = params.buft(kind, il, tag, buft, params.buft_user_data);
+    const int32_t named = il >= 0 ? il + (int32_t) params.layer_name_base : il;
+    ggml_backend_buffer_type_t res = params.buft(kind, named, tag, buft, params.buft_user_data);
     return res != nullptr ? res : buft;
 }

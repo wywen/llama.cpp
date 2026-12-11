@@ -547,6 +547,11 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // added to each layer number the context gives a name: its memory's tensors (cache_k_l<il>), the il its
+        // cb_memory_buft receives, and its graph nodes (l_out-<il>), so that a draft model with layers of its own can
+        // number them past its target's in one namespace; 0 = the model's own numbers [EXPERIMENTAL]
+        uint32_t layer_name_base;
     };
 
     struct llama_model_tensor_override {

@@ -323,8 +323,9 @@ llama_memory_cparams llama_cparams_memory_shape(const llama_model & model, const
         cparams.n_rs_seq = 0;
     }
 
-    cparams.offload_kqv = params.offload_kqv;
-    cparams.ctx_type    = params.ctx_type;
+    cparams.offload_kqv     = params.offload_kqv;
+    cparams.ctx_type        = params.ctx_type;
+    cparams.layer_name_base = params.layer_name_base;
     cparams.n_ctx       = params.n_ctx == 0 ? hparams.n_ctx_train : params.n_ctx;
 
     cparams.ctx_other        = nullptr;
@@ -341,16 +342,11 @@ llama_memory_cparams llama_cparams_memory_shape(const llama_model & model, const
         cparams.mem_shares_other = true;
     }
 
+    // EAGLE3 and DFlash read the token embedding and LM head of ctx_other's model when they have none of their own, and
+    // a DFlash draft reads the target's layer input device buffer; their memory is their own, so its shape does not
+    // depend on ctx_other, and a memory plan, made before any context exists, needs none (the context requires it)
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
-        if (model.tok_embd == nullptr || model.output == nullptr) {
-            if (params.ctx_other == nullptr) {
-                throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
-            }
-            cparams.ctx_other = params.ctx_other;
-        } else if (model.arch == LLM_ARCH_DFLASH) {
-            // used to read the target's layer input device buffer
-            cparams.ctx_other = params.ctx_other;
-        }
+        cparams.ctx_other = params.ctx_other;
     }
 
     // a file of NextN layers alone can leave its token embedding and LM head to the target model it drafts for:
@@ -441,6 +437,7 @@ llama_memory_i * llama_context_create_memory(
         /*.buft_user_data    =*/ params.cb_memory_buft_user_data,
         /*.rot_set           =*/ params.cb_kv_rot_set,
         /*.rot_set_user_data =*/ params.cb_kv_rot_set_user_data,
+        /*.layer_name_base   =*/ cparams.layer_name_base,
     });
 
     return model.create_memory(params_mem, cparams);
@@ -466,6 +463,11 @@ llama_context::llama_context(
     const auto & hparams = model.hparams;
 
     static_cast<llama_memory_cparams &>(cparams) = llama_cparams_memory_shape(model, params);
+
+    if ((model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) &&
+            (model.tok_embd == nullptr || model.output == nullptr) && cparams.ctx_other == nullptr) {
+        throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+    }
 
     // planning the memory does not need ctx_other, building the graphs does
     if (llama_model_borrows_head(model, params.ctx_type)) {
@@ -3324,7 +3326,8 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
+        bool embd) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
 
     if (n_tokens % n_seqs != 0) {
@@ -3347,7 +3350,7 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_outputs = n_outputs;
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
-    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs, embd ? model.hparams.n_embd_inp_enc() : 0);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
@@ -3605,7 +3608,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 llm_graph_cb llama_context::graph_get_cb() const {
     return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
-            ggml_format_name(cur, "%s-%d", name, il);
+            ggml_format_name(cur, "%s-%d", name, il + (int) cparams.layer_name_base);
         } else {
             ggml_set_name(cur, name);
         }
@@ -4832,6 +4835,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.layer_name_base             =*/ 0,
     };
 
     return result;
@@ -5552,6 +5556,32 @@ struct ggml_cgraph * llama_graph_reserve_widest_extent(struct llama_context * ct
         return nullptr;
     }
     return ctx->graph_reserve_widest(mctx.get());
+}
+
+struct ggml_cgraph * llama_graph_reserve_embd(
+        struct llama_context * ctx,
+        uint32_t n_tokens,
+        uint32_t n_seqs,
+        uint32_t n_outputs) {
+    auto memory = ctx->get_memory();
+    llama_memory_context_ptr mctx;
+    if (memory) {
+        mctx = memory->init_full();
+    }
+    return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get(), false, nullptr, true);
+}
+
+struct ggml_cgraph * llama_graph_reserve_embd_extent(
+        struct llama_context * ctx,
+        uint32_t n_tokens,
+        uint32_t n_seqs,
+        uint32_t n_outputs,
+        uint32_t n_cells) {
+    llama_memory_context_ptr mctx;
+    if (!init_memory_at_extent(ctx, n_cells, mctx)) {
+        return nullptr;
+    }
+    return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get(), false, nullptr, true);
 }
 
 bool llama_sched_reserve_pending(const struct llama_context * ctx) {

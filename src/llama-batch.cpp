@@ -589,7 +589,7 @@ bool llama_batch_allocr::init(
     return true;
 }
 
-llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs) {
+llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs, uint32_t n_embd) {
     const uint32_t n_tokens = n_seq_tokens*n_seqs;
 
     clear();
@@ -599,8 +599,8 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
 
     auto udata = std::make_shared<llama_ubatch::data_t>();
 
-    udata->token     .resize(n_tokens);
-    udata->embd      .clear();
+    udata->token     .resize(n_embd > 0 ? 0 : n_tokens);
+    udata->embd      .assign((size_t) n_tokens*n_embd, 0.0f);
     udata->embd_state.clear();
     udata->pos       .resize(n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
@@ -622,8 +622,8 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.n_seqs_unq   =*/ n_seqs,
         /*.n_pos        =*/ n_pos_per_embd,
 
-        /*.token        =*/ udata->token.data(),
-        /*.embd         =*/ nullptr,
+        /*.token        =*/ n_embd > 0 ? nullptr : udata->token.data(),
+        /*.embd         =*/ n_embd > 0 ? udata->embd.data() : nullptr,
         /*.embd_state   =*/ nullptr,
         /*.embd_row     =*/ nullptr,
         /*.pos          =*/ udata->pos.data(),
