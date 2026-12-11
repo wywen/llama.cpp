@@ -755,6 +755,39 @@ enum ggml_status ggml_backend_metal_encode_nodes(
     return GGML_STATUS_SUCCESS;
 }
 
+enum ggml_status ggml_backend_metal_encode_kernels(
+        ggml_backend_t backend, struct ggml_cgraph * graph,
+        const struct ggml_backend_metal_kernel * kernels, int n_kernels,
+        void * cmd_buf, int * n_refused) {
+    if (!ggml_backend_is_metal(backend)) {
+        GGML_LOG_ERROR("%s: not a Metal backend\n", __func__);
+        return GGML_STATUS_FAILED;
+    }
+    if (graph == NULL || kernels == NULL || n_kernels <= 0) {
+        GGML_LOG_ERROR("%s: no graph or no kernels\n", __func__);
+        return GGML_STATUS_FAILED;
+    }
+    for (int k = 0; k < n_kernels; k++) {
+        const bool in_graph = kernels[k].i0 >= 0 && kernels[k].i0 < kernels[k].i1 && kernels[k].i1 <= graph->n_nodes;
+        if (!in_graph || (k > 0 && kernels[k].i0 != kernels[k - 1].i1)) {
+            GGML_LOG_ERROR("%s: kernel %d, nodes [%d, %d), does not follow the one before it in a graph of %d nodes\n",
+                    __func__, k, kernels[k].i0, kernels[k].i1, graph->n_nodes);
+            return GGML_STATUS_FAILED;
+        }
+    }
+    if (cmd_buf == NULL) {
+        GGML_LOG_ERROR("%s: no command buffer\n", __func__);
+        return GGML_STATUS_FAILED;
+    }
+
+    const int refused = ggml_metal_encode_kernels((ggml_metal_t)backend->context, graph, kernels, n_kernels, cmd_buf);
+    if (n_refused != NULL) {
+        *n_refused = refused;
+    }
+
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_backend_metal_compile_nodes(ggml_backend_t backend, struct ggml_cgraph * graph, int i0, int i1) {
     if (!ggml_backend_is_metal(backend)) {
         GGML_LOG_ERROR("%s: not a Metal backend\n", __func__);

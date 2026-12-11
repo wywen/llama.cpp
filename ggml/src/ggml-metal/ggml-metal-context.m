@@ -368,8 +368,10 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
 // encode nodes [i0, i1) of gf into cmd_buf with the context's fusion, concurrency and debug settings
 // every path that computes graph nodes encodes them through this function, so a range encodes the same kernels,
 // fusions and barriers whichever path encodes it
-static void ggml_metal_encode_range(ggml_metal_t ctx, ggml_metal_cmd_buf_t cmd_buf, struct ggml_cgraph * gf,
-        int i0, int i1, bool use_capture) {
+// with kernels (NULL: none stated), which tile [i0, i1), each kernel's fusion is the stated one; returns how many of
+// the kernels stated as a fusion were encoded without it
+static int ggml_metal_encode_range(ggml_metal_t ctx, ggml_metal_cmd_buf_t cmd_buf, struct ggml_cgraph * gf,
+        int i0, int i1, bool use_capture, const struct ggml_backend_metal_kernel * kernels, int n_kernels) {
     ggml_metal_op_t op = ggml_metal_op_init(
         ctx->dev,
         cmd_buf,
@@ -381,6 +383,10 @@ static void ggml_metal_encode_range(ggml_metal_t ctx, ggml_metal_cmd_buf_t cmd_b
         use_capture,
         ctx->debug_graph);
 
+    if (kernels != NULL) {
+        ggml_metal_op_state_kernels(op, kernels, n_kernels);
+    }
+
     for (int idx = 0; idx < ggml_metal_op_n_nodes(op); ++idx) {
         const int res = ggml_metal_op_encode(op, idx);
         if (res == 0) {
@@ -390,7 +396,11 @@ static void ggml_metal_encode_range(ggml_metal_t ctx, ggml_metal_cmd_buf_t cmd_b
         idx += res - 1;
     }
 
+    const int n_refused = ggml_metal_op_n_refused(op);
+
     ggml_metal_op_free(op);
+
+    return n_refused;
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -826,14 +836,26 @@ void ggml_metal_encode_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, int i0, 
 
     // the encoders are autoreleased; the caller's thread may have no pool
     @autoreleasepool {
-        ggml_metal_encode_range(ctx, cmd_buf, gf, i0, i1, false);
+        ggml_metal_encode_range(ctx, cmd_buf, gf, i0, i1, false, NULL, 0);
+    }
+}
+
+int ggml_metal_encode_kernels(ggml_metal_t ctx, struct ggml_cgraph * gf,
+        const struct ggml_backend_metal_kernel * kernels, int n_kernels, ggml_metal_cmd_buf_t cmd_buf) {
+    // keep the memory wired, as a graph compute does
+    ggml_metal_device_rsets_keep_alive(ctx->dev);
+
+    // the encoders are autoreleased; the caller's thread may have no pool
+    @autoreleasepool {
+        return ggml_metal_encode_range(ctx, cmd_buf, gf, kernels[0].i0, kernels[n_kernels - 1].i1, false,
+                kernels, n_kernels);
     }
 }
 
 void ggml_metal_compile_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, int i0, int i1) {
     // the range is walked as an encode into a command buffer walks it, by an encoder that encodes nothing
     @autoreleasepool {
-        ggml_metal_encode_range(ctx, NULL, gf, i0, i1, false);
+        ggml_metal_encode_range(ctx, NULL, gf, i0, i1, false, NULL, 0);
     }
 }
 
@@ -920,7 +942,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
 
-        ggml_metal_encode_range(ctx, (ggml_metal_cmd_buf_t) cmd_buf, ctx->gf, idx_start, idx_end, ctx->capture_compute == 0);
+        ggml_metal_encode_range(ctx, (ggml_metal_cmd_buf_t) cmd_buf, ctx->gf, idx_start, idx_end, ctx->capture_compute == 0, NULL, 0);
 
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];

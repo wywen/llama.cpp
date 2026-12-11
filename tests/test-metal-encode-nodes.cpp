@@ -13,6 +13,10 @@
 // - the encode leaves the caller's buffer unenqueued and the backend does not wait for it;
 // - a synchronize waits for a caller buffer committed before a commit fence, and only then.
 //
+// - kernels the caller states (ggml_backend_metal_encode_kernels) fuse as stated: the runs the stock compute fuses, some
+//   of them, or none; a stated fusion the nodes do not match is encoded node by node and counted as refused; a list
+//   that does not tile a range of the graph is refused whole.
+//
 // Everything needs a Metal device, so the binary skips without one.
 
 #include "ggml.h"
@@ -294,6 +298,117 @@ static void test_ranges(fixture & f, const reference & ref) {
     }
 }
 
+// the kernels of the whole graph: layer k's two adds as one ADD_CHAIN kernel where fused[k], else each alone, and its
+// scale alone
+static std::vector<ggml_backend_metal_kernel> layer_kernels(const std::array<bool, kLayers> & fused) {
+    std::vector<ggml_backend_metal_kernel> kernels;
+    for (int k = 0; k < kLayers; k++) {
+        const int i = k*kNodesPerLayer;
+        if (fused[k]) {
+            kernels.push_back({ i, i + 2, GGML_METAL_FUSION_ADD_CHAIN });
+        } else {
+            kernels.push_back({ i,     i + 1, GGML_METAL_FUSION_NONE });
+            kernels.push_back({ i + 1, i + 2, GGML_METAL_FUSION_NONE });
+        }
+        kernels.push_back({ i + 2, i + 3, GGML_METAL_FUSION_NONE });
+    }
+    return kernels;
+}
+
+// encodes the kernels into one command buffer, commits it and waits; true when the encode succeeded and the buffer
+// completed
+static bool run_kernels(fixture & f, const std::vector<ggml_backend_metal_kernel> & kernels, int * n_refused) {
+    void * cb = test_metal_command_buffer_new(f.queue);
+    bool ok = ggml_backend_metal_encode_kernels(f.backend, f.gf, kernels.data(), (int) kernels.size(), cb, n_refused) == GGML_STATUS_SUCCESS;
+    test_metal_command_buffer_commit(cb);
+    test_metal_command_buffer_wait(cb);
+    ok = ok && test_metal_command_buffer_completed(cb);
+    test_metal_command_buffer_release(cb);
+    return ok;
+}
+
+static void test_kernels(fixture & f, const reference & ref) {
+    struct row {
+        const char *                           scenario;
+        std::vector<ggml_backend_metal_kernel> kernels;
+        uint64_t                               fusions;
+        int                                    refused;
+        const char *                           what;
+    };
+    // a stated fusion over layer 0's second add and its scale, which no ADD_CHAIN matches
+    std::vector<ggml_backend_metal_kernel> unmatched = layer_kernels({ false, true, true, true });
+    unmatched[1] = { 1, 3, GGML_METAL_FUSION_ADD_CHAIN };
+    unmatched.erase(unmatched.begin() + 2);
+    // a fusion other than the one the nodes match
+    std::vector<ggml_backend_metal_kernel> other = layer_kernels({ true, true, true, true });
+    other[0].fusion = GGML_METAL_FUSION_NORM_MUL;
+
+    const std::vector<row> rows = {
+        { "kernels-stock", layer_kernels({ true, true, true, true }),     (uint64_t) kLayers,     0, "the runs the stock compute fuses" },
+        { "kernels-some",  layer_kernels({ false, true, false, true }),   2,                      0, "two of the runs" },
+        { "kernels-none",  layer_kernels({ false, false, false, false }), 0,                      0, "no fusion" },
+        { "kernels-unmatched", unmatched,                                 (uint64_t) kLayers - 1, 1, "a fusion its nodes do not match" },
+        { "kernels-other", other,                                         (uint64_t) kLayers - 1, 1, "another fusion than the nodes match" },
+    };
+
+    for (const row & r : rows) {
+        f.poison();
+        f.stats_reset(f.finfo);
+        int n_refused = -1;
+        check(run_kernels(f, r.kernels, &n_refused), r.scenario, "the kernels encode and complete");
+        check(n_refused == r.refused, r.scenario, r.refused == 0 ? "no stated fusion is refused" : "the stated fusion is refused and counted");
+        check(f.fusions() == r.fusions, r.scenario, "exactly the stated fusions fire");
+
+        // a fused run never stores its first add, which keeps the poison; every node a kernel writes is exact
+        std::vector<bytes> res = f.results();
+        std::vector<bytes> want = ref.results;
+        bool intermediates = true;
+        for (const ggml_backend_metal_kernel & kernel : r.kernels) {
+            const bool fires = kernel.fusion == GGML_METAL_FUSION_ADD_CHAIN && kernel.i0 % kNodesPerLayer == 0;
+            if (kernel.i0 % kNodesPerLayer == 0 && !fires) {
+                // the run's first add is written, the sum of its two sources: check it against the next node's bytes
+                intermediates = intermediates && res[kernel.i0] != ref.results[kernel.i0];
+                want[kernel.i0] = res[kernel.i0];
+            }
+        }
+        check(intermediates, r.scenario, "a run that does not fuse writes the intermediate the stock compute fuses away");
+        check(res == want, r.scenario, "every other node equals the stock compute bitwise");
+        printf("     %-20s %s: %llu fusions, %d refused\n", r.scenario, r.what, (unsigned long long) f.fusions(), n_refused);
+    }
+
+    const char * sc = "kernels-refused";
+    void * cb = test_metal_command_buffer_new(f.queue);
+    const int n = f.n_nodes();
+    const std::vector<std::vector<ggml_backend_metal_kernel>> lists = {
+        { { 0, 2, GGML_METAL_FUSION_ADD_CHAIN }, { 3, n, GGML_METAL_FUSION_NONE } }, // a gap
+        { { 0, 3, GGML_METAL_FUSION_NONE }, { 2, n, GGML_METAL_FUSION_NONE } },      // an overlap
+        { { 3, n, GGML_METAL_FUSION_NONE }, { 0, 3, GGML_METAL_FUSION_NONE } },      // descending
+        { { 0, 0, GGML_METAL_FUSION_NONE }, { 0, n, GGML_METAL_FUSION_NONE } },      // an empty kernel
+        { { 0, n + 1, GGML_METAL_FUSION_NONE } },                                     // past the graph
+        { { -1, n, GGML_METAL_FUSION_NONE } },                                        // before the graph
+    };
+    bool refused = true;
+    for (const std::vector<ggml_backend_metal_kernel> & list : lists) {
+        refused = refused && ggml_backend_metal_encode_kernels(f.backend, f.gf, list.data(), (int) list.size(), cb, nullptr) == GGML_STATUS_FAILED;
+    }
+    check(refused, sc, "kernels that do not tile a range of the graph fail");
+    const std::vector<ggml_backend_metal_kernel> whole = layer_kernels({ true, true, true, true });
+    check(ggml_backend_metal_encode_kernels(f.backend, f.gf, nullptr, 1, cb, nullptr) == GGML_STATUS_FAILED, sc, "no kernels fail");
+    check(ggml_backend_metal_encode_kernels(f.backend, f.gf, whole.data(), 0, cb, nullptr) == GGML_STATUS_FAILED, sc, "an empty list fails");
+    check(ggml_backend_metal_encode_kernels(f.backend, nullptr, whole.data(), (int) whole.size(), cb, nullptr) == GGML_STATUS_FAILED, sc, "a null graph fails");
+    check(ggml_backend_metal_encode_kernels(f.backend, f.gf, whole.data(), (int) whole.size(), nullptr, nullptr) == GGML_STATUS_FAILED, sc, "a null command buffer fails");
+    test_metal_command_buffer_release(cb);
+
+    // a list over part of the graph encodes that range alone
+    f.poison();
+    const std::vector<ggml_backend_metal_kernel> first_layer = { { 0, 2, GGML_METAL_FUSION_ADD_CHAIN }, { 2, 3, GGML_METAL_FUSION_NONE } };
+    int n_refused = -1;
+    check(run_kernels(f, first_layer, &n_refused) && n_refused == 0, "kernels-part", "kernels over the first layer encode");
+    const std::vector<bytes> res = f.results();
+    check(res[1] == ref.results[1] && res[2] == ref.results[2], "kernels-part", "the first layer equals the stock compute bitwise");
+    check(res[5] != ref.results[5], "kernels-part", "no node past the kernels is written");
+}
+
 static void test_refused(fixture & f) {
     const char * sc = "refused";
     const int n = f.n_nodes();
@@ -482,6 +597,7 @@ int main(void) {
     check(ref.fusions == (uint64_t) kLayers, "reference", "the stock compute fuses the run of every layer");
 
     test_ranges(f, ref);
+    test_kernels(f, ref);
     test_refused(f);
     test_unowned(f, ref);
     test_fence(f, ref);

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "ggml-impl.h"
+#include "ggml-metal.h"
 
 #include <stdbool.h>
 
@@ -34,20 +35,7 @@ typedef enum ggml_metal_fusion_mode {
     GGML_METAL_FUSION_DRY,
 } ggml_metal_fusion_mode;
 
-// identifier of each fusion pattern so the op encoders know which kernel to use
-typedef enum ggml_metal_fusion_id {
-    GGML_METAL_FUSION_NONE = 0,
-    GGML_METAL_FUSION_NORM_MUL,     // NORM/RMS_NORM + MUL
-    GGML_METAL_FUSION_NORM_MUL_ADD, // NORM/RMS_NORM + MUL + ADD
-    GGML_METAL_FUSION_NORM_SCALE,   // NORM/RMS_NORM + SCALE
-    GGML_METAL_FUSION_ADD_CHAIN,    // ADD x N (N in [2, 7])
-    GGML_METAL_FUSION_SNAKE,        // MUL + SIN + SQR + MUL + ADD
-    GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
-    GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
-    GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
-    GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
-    GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
-} ggml_metal_fusion_id;
+// ggml_metal_fusion_id, the identifier of each fusion pattern, is declared in ggml-metal.h
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
 
@@ -97,6 +85,18 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
         ggml_metal_fusion_mode mode,
         int * n_out);
 
+// compute phase: the pattern `id` of `n` nodes starting at idx (a position in node_idxs), when it matches in `mode`;
+// nullptr when no pattern of that identifier and length matches there. the encoders ask this in place of
+// ggml_metal_fusion_next when the caller states the kernels of a graph (ggml_backend_metal_encode_kernels)
+const ggml_metal_fusion * ggml_metal_fusion_stated(
+        const struct ggml_cgraph * gf,
+        const int * node_idxs,
+        int n_idxs,
+        int idx,
+        ggml_metal_fusion_id id,
+        int n,
+        ggml_metal_fusion_mode mode);
+
 // compile phase: every fusion starting at idx (a position in node_idxs) that matches in DRY mode, i.e. that FULL may
 // choose for some placement of the graph's tensors in memory. writes up to n_max patterns to fusions and their node
 // counts to n_fused, and returns how many match (which may exceed n_max).
@@ -118,6 +118,14 @@ bool ggml_metal_fusion_concurrent(
         int n_idxs,
         int idx,
         bool use_fusion);
+
+// compute phase: as ggml_metal_fusion_concurrent, for a kernel of n_fuse nodes starting at idx
+bool ggml_metal_fusion_concurrent_n(
+        struct ggml_mem_ranges * mrs,
+        const struct ggml_cgraph * gf,
+        const int * node_idxs,
+        int idx,
+        int n_fuse);
 
 // optimize phase: maximum number of nodes starting at idx (a raw sequential graph index) that
 // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.

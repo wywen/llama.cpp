@@ -155,6 +155,45 @@ GGML_BACKEND_API void * ggml_backend_metal_device_get_mtl_device(ggml_backend_de
 GGML_BACKEND_API enum ggml_status ggml_backend_metal_encode_nodes(
         ggml_backend_t backend, struct ggml_cgraph * graph, int i0, int i1, void * cmd_buf);
 
+//
+// encoding kernels the caller states
+//
+
+// identifier of each fusion pattern, so the op encoders know which kernel to use and a caller can state one
+typedef enum ggml_metal_fusion_id {
+    GGML_METAL_FUSION_NONE = 0,
+    GGML_METAL_FUSION_NORM_MUL,     // NORM/RMS_NORM + MUL
+    GGML_METAL_FUSION_NORM_MUL_ADD, // NORM/RMS_NORM + MUL + ADD
+    GGML_METAL_FUSION_NORM_SCALE,   // NORM/RMS_NORM + SCALE
+    GGML_METAL_FUSION_ADD_CHAIN,    // ADD x N (N in [2, 7])
+    GGML_METAL_FUSION_SNAKE,        // MUL + SIN + SQR + MUL + ADD
+    GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
+    GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
+    GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
+    GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+    GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+} ggml_metal_fusion_id;
+
+// one kernel of a graph: nodes [i0, i1), empty ones included, and the fusion that encodes them
+struct ggml_backend_metal_kernel {
+    int i0;
+    int i1;
+    enum ggml_metal_fusion_id fusion; // GGML_METAL_FUSION_NONE: each node alone
+};
+
+// Encode `kernels` into `cmd_buf` as ggml_backend_metal_encode_nodes encodes the range they span, [kernels[0].i0,
+// kernels[n_kernels - 1].i1), with one difference: the fusion of each kernel is the stated one, in place of the longest
+// pattern the encoder would match. The kernels are ascending and adjacent, each holds a node, and no fusion crosses
+// a kernel's ends. The stated pattern is still checked in full, placement included, so a kernel whose nodes that
+// fusion cannot encode where they are is encoded node by node and counted in *n_refused (NULL: not counted): the
+// count is how many stated fusions did not fire. Everything else is as ggml_backend_metal_encode_nodes states it.
+// GGML_STATUS_FAILED, logging why and encoding nothing, for kernels that are not such a list of a range of the graph,
+// a NULL command buffer or a backend that is not Metal.
+GGML_BACKEND_API enum ggml_status ggml_backend_metal_encode_kernels(
+        ggml_backend_t backend, struct ggml_cgraph * graph,
+        const struct ggml_backend_metal_kernel * kernels, int n_kernels,
+        void * cmd_buf, int * n_refused);
+
 // Compile the pipeline of every kernel that ggml_backend_metal_encode_nodes would set encoding nodes [i0, i1) of
 // `graph`, and encode nothing: the nodes are walked as that encode walks them, with the same fusion and the same
 // kernel choices, so the pipelines are the ones it would look up, and each one not yet compiled is compiled. The
