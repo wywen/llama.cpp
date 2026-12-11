@@ -1321,6 +1321,8 @@ struct ggml_backend_sched {
     bool has_caller_alloc;
     struct ggml_backend_sched_caller_alloc caller_alloc;
     bool caller_allocating; // inside the alloc callback
+    struct ggml_cgraph * placing; // the graph of the place callback while inside it
+    bool splits_stated; // the place callback stated the splits, see ggml_backend_sched_set_splits
     struct ggml_tensor ** hv_named_copies; // [hash_set.size][n_backends], NULL without a caller allocator
     // compute buffers by the first backend of their buffer type
     ggml_backend_buffer_t caller_buffers[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_CALLER_BUFFERS];
@@ -1616,6 +1618,100 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     }
 }
 
+static void ggml_backend_sched_splits_grow(ggml_backend_sched_t sched, int n_splits) {
+    if (n_splits <= sched->splits_capacity) {
+        return;
+    }
+    int old_cap = sched->splits_capacity;
+    while (sched->splits_capacity < n_splits) {
+        sched->splits_capacity *= 2;
+    }
+    sched->splits = (ggml_backend_sched_split *)
+        realloc(sched->splits, sched->splits_capacity * sizeof(struct ggml_backend_sched_split));
+    GGML_ASSERT(sched->splits != NULL);
+    for (int k = old_cap; k < sched->splits_capacity; k++) {
+        memset(&sched->splits[k], 0, sizeof(struct ggml_backend_sched_split));
+    }
+}
+
+// takes the splits the place callback stated (ggml_backend_sched_set_splits): gives each input its named copy and
+// points the nodes that read it at the copy
+static bool ggml_backend_sched_take_stated_splits(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    for (int i = 0; i < graph->n_leafs; i++) {
+        if (tensor_backend_id(graph->leafs[i]) == -1) {
+            GGML_LOG_ERROR("%s: leaf %s has no backend\n", __func__, graph->leafs[i]->name);
+            return false;
+        }
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (tensor_backend_id(graph->nodes[i]) == -1) {
+            GGML_LOG_ERROR("%s: node %d (%s) has no backend\n", __func__, i, graph->nodes[i]->name);
+            return false;
+        }
+    }
+    if (sched->n_splits < 1 || sched->splits[sched->n_splits - 1].i_end != graph->n_nodes) {
+        GGML_LOG_ERROR("%s: the stated splits do not hold the %d nodes of the graph\n", __func__, graph->n_nodes);
+        return false;
+    }
+
+    for (int i_split = 0; i_split < sched->n_splits; i_split++) {
+        struct ggml_backend_sched_split * split = &sched->splits[i_split];
+        const int cur_backend_id = split->backend_id;
+        for (int k = 0; k < split->n_inputs; k++) {
+            struct ggml_backend_sched_split_input * input = &split->inputs[k];
+            const size_t src_id = hash_id(input->tensor);
+            struct ggml_tensor * named = sched->hv_named_copies[src_id * sched->n_backends + cur_backend_id];
+            if (named == NULL) {
+                GGML_LOG_ERROR("%s: no copy of %s named for backend %s\n", __func__, input->tensor->name,
+                    ggml_backend_name(sched->backends[cur_backend_id]));
+                return false;
+            }
+            tensor_id_copy(src_id, cur_backend_id, 0) = named;
+            tensor_backend_id(named) = cur_backend_id;
+            input->copy = named;
+            input->is_split_copy = ggml_backend_sched_is_host_weight(input->tensor);
+            if (!input->is_split_copy && input->requires_copy) {
+                sched->hv_tensor_requires_copy[src_id] = true;
+            }
+        }
+        for (int i = split->i_start; i < split->i_end; i++) {
+            struct ggml_tensor * node = graph->nodes[i];
+            if (ggml_is_view_op(node->op)) {
+                continue;
+            }
+            if (tensor_backend_id(node) != cur_backend_id) {
+                GGML_LOG_ERROR("%s: node %d (%s) is not on the backend of the split stated for it\n", __func__, i, node->name);
+                return false;
+            }
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                struct ggml_tensor * src = node->src[j];
+                if (src == NULL) {
+                    continue;
+                }
+                size_t src_id = hash_id(src);
+                const int src_backend_id = sched->hv_tensor_backend_ids[src_id];
+                if (src_backend_id == -1) {
+                    GGML_LOG_ERROR("%s: node %d (%s) reads %s, which has no backend\n", __func__, i, node->name, src->name);
+                    return false;
+                }
+                if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                    struct ggml_tensor * copy = tensor_id_copy(src_id, cur_backend_id, 0);
+                    if (copy == NULL) {
+                        GGML_LOG_ERROR("%s: node %d (%s) reads %s, which no split up to its own states as an input on %s\n",
+                            __func__, i, node->name, src->name, ggml_backend_name(sched->backends[cur_backend_id]));
+                        return false;
+                    }
+                    node->src[j] = copy;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool ggml_backend_sched_assign_and_split(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+static bool ggml_backend_sched_build_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 static bool ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
@@ -1629,11 +1725,30 @@ static bool ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
     // the rewrite callback can change the nodes of a reused graph without a reset
     graph->visited_hash_set.generation = ggml_graph_next_uid();
 
-    if (sched->has_caller_alloc && !sched->caller_alloc.place(sched, graph, sched->caller_alloc.user_data)) {
-        GGML_LOG_ERROR("%s: the caller allocator failed to place the graph\n", __func__);
+    sched->splits_stated = false;
+    if (sched->has_caller_alloc) {
+        sched->placing = graph;
+        const bool placed = sched->caller_alloc.place(sched, graph, sched->caller_alloc.user_data);
+        sched->placing = NULL;
+        if (!placed) {
+            GGML_LOG_ERROR("%s: the caller allocator failed to place the graph\n", __func__);
+            return false;
+        }
+    }
+
+    if (sched->splits_stated ? !ggml_backend_sched_take_stated_splits(sched, graph) : !ggml_backend_sched_assign_and_split(sched, graph)) {
         return false;
     }
 
+    if (sched->debug) {
+        ggml_backend_sched_print_assignments(sched, graph);
+    }
+
+    return ggml_backend_sched_build_split_graph(sched, graph);
+}
+
+// passes 1 to 5 of a split the caller did not state
+static bool ggml_backend_sched_assign_and_split(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // pass 1: assign backends to ops with pre-allocated inputs
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
@@ -2006,10 +2121,11 @@ static bool ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         sched->n_splits = i_split + 1;
     }
 
-    if (sched->debug) {
-        ggml_backend_sched_print_assignments(sched, graph);
-    }
+    return true;
+}
 
+// collects the graph inputs, lets the backends optimize the splits, and builds the split graph
+static bool ggml_backend_sched_build_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // pass 6: collect all input tensors into graph_inputs
     //         this includes inputs not consumed by any node (e.g. the embeddings input of a text-only batch) so that
     //         the graph composition does not depend on which inputs are used, which would otherwise cause graph
@@ -3119,6 +3235,49 @@ void ggml_backend_sched_set_tensor_copy(ggml_backend_sched_t sched, struct ggml_
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
     sched->hv_named_copies[hash_id(tensor) * sched->n_backends + backend_index] = copy;
     sched->is_reset = false;
+}
+
+bool ggml_backend_sched_set_splits(ggml_backend_sched_t sched, const struct ggml_backend_sched_stated_split * splits, int n_splits) {
+    GGML_ASSERT(sched);
+    if (sched->placing == NULL) {
+        GGML_LOG_ERROR("%s: called outside the place callback\n", __func__);
+        return false;
+    }
+    if (splits == NULL || n_splits < 1) {
+        return false;
+    }
+    int i_next = 0;
+    for (int s = 0; s < n_splits; s++) {
+        const int backend_id = ggml_backend_sched_backend_id(sched, splits[s].backend);
+        if (backend_id < 0 || splits[s].i_start != i_next || splits[s].i_end <= splits[s].i_start ||
+            splits[s].n_inputs < 0 || (splits[s].n_inputs > 0 && splits[s].inputs == NULL)) {
+            GGML_LOG_ERROR("%s: split %d is not stated in order on a backend of the scheduler\n", __func__, s);
+            return false;
+        }
+        i_next = splits[s].i_end;
+    }
+    if (i_next != sched->placing->n_nodes) {
+        GGML_LOG_ERROR("%s: the splits hold %d nodes of a graph of %d\n", __func__, i_next, sched->placing->n_nodes);
+        return false;
+    }
+
+    ggml_backend_sched_splits_grow(sched, n_splits);
+    for (int s = 0; s < n_splits; s++) {
+        struct ggml_backend_sched_split * split = &sched->splits[s];
+        split->backend_id = ggml_backend_sched_backend_id(sched, splits[s].backend);
+        split->i_start = splits[s].i_start;
+        split->i_end = splits[s].i_end;
+        split->n_inputs = splits[s].n_inputs;
+        while (split->inputs_capacity < split->n_inputs) {
+            ggml_backend_sched_split_inputs_grow(split);
+        }
+        for (int k = 0; k < split->n_inputs; k++) {
+            split->inputs[k] = { splits[s].inputs[k].tensor, NULL, false, splits[s].inputs[k].requires_copy };
+        }
+    }
+    sched->n_splits = n_splits;
+    sched->splits_stated = true;
+    return true;
 }
 
 bool ggml_backend_sched_alloc_tensor(ggml_backend_sched_t sched, struct ggml_tensor * tensor, int chunk, size_t offset) {

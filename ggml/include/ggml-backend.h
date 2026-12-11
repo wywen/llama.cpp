@@ -567,7 +567,8 @@ extern "C" {
 
     struct ggml_backend_sched_caller_alloc {
         // after the graph-rewrite callback and before the graph is split: the caller assigns a backend to the nodes with
-        // ggml_backend_sched_set_tensor_backend, and names with ggml_backend_sched_set_tensor_copy the copy of each tensor
+        // ggml_backend_sched_set_tensor_backend (and may state the splits, see ggml_backend_sched_set_splits), and names
+        // with ggml_backend_sched_set_tensor_copy the copy of each tensor
         // a split reads on a backend that cannot address it; returning false fails the call
         bool (*place)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, void * user_data);
         // after the graph is split, with the graph the backends compute (ggml_backend_sched_get_graph): the caller gives
@@ -602,6 +603,32 @@ extern "C" {
     // memory, that the caller allocator gives memory like any other. Call it from the place callback; the copy lasts
     // until the scheduler is reset. A split that reads a tensor its backend cannot address fails without a named copy
     GGML_API void                 ggml_backend_sched_set_tensor_copy(ggml_backend_sched_t sched, struct ggml_tensor * tensor, ggml_backend_t backend, struct ggml_tensor * copy);
+
+    // One tensor a stated split reads through its named copy on the split backend
+    struct ggml_backend_sched_stated_input {
+        struct ggml_tensor * tensor;
+        // a computed node reads it: one of the split for a weight in host memory, which every split reading it copies
+        // again, and one of the graph for any other tensor
+        bool requires_copy;
+    };
+
+    // One split of a graph as the caller states it: the nodes i_start to i_end - 1 of the graph, on `backend`
+    struct ggml_backend_sched_stated_split {
+        ggml_backend_t backend;
+        int i_start;
+        int i_end;
+        const struct ggml_backend_sched_stated_input * inputs;
+        int n_inputs;
+    };
+
+    // States the splits of the graph being placed. Call it from the place callback. The scheduler then takes the
+    // splits and the backends as stated and assigns none itself: every node and leaf of the graph has a backend
+    // (ggml_backend_sched_set_tensor_backend), the splits are in order and hold every node between them, the nodes of
+    // a split that are not view ops are on its backend, and every tensor one of them reads that its backend cannot
+    // address is an input, with a named copy (ggml_backend_sched_set_tensor_copy), of that split or of an earlier one
+    // on the backend. The split fails where the statement does not hold.
+    // returns false, stating nothing, outside the place callback or for splits that are not in order
+    GGML_API bool                 ggml_backend_sched_set_splits(ggml_backend_sched_t sched, const struct ggml_backend_sched_stated_split * splits, int n_splits);
 
     // Gives `tensor` its memory at `offset` of compute buffer `chunk` of its backend's buffer type. Call it from the
     // alloc callback, for a tensor of the split graph that views nothing and has no memory
