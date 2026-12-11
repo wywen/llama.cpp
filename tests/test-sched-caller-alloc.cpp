@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <utility>
 #include <vector>
 
 static constexpr int N_K = 64;
@@ -69,12 +70,21 @@ enum alloc_mode {
     ALLOC_LEAVE_ONE,  // one tensor is left without memory
 };
 
+// how the test caller leaves the split to the scheduler
+enum split_mode {
+    SPLITS_DERIVED,          // the scheduler assigns the rest of the backends and splits the graph
+    SPLITS_STATED,           // the caller assigns every backend and states the splits
+    SPLITS_STATED_NO_INPUT,  // and leaves the last split's inputs out
+};
+
 struct caller {
     ggml_backend_t backend;   // runs every node but h
     ggml_backend_t cpu;
     ggml_context * ctx_copies;
     std::map<ggml_backend_buffer_type_t, std::vector<ggml_backend_buffer_t>> buffers;
     alloc_mode mode     = ALLOC_PACKED;
+    split_mode splits   = SPLITS_DERIVED;
+    int  n_stated       = 0;       // the splits last stated
     bool name_copies    = true;
     int  n_copies       = 0;
     int  n_refused      = 0;
@@ -93,12 +103,68 @@ static ggml_backend_buffer_type_t storage_buft(ggml_backend_sched_t sched, ggml_
     return b ? ggml_backend_sched_get_buffer_type(sched, b) : nullptr;
 }
 
+static bool is_view_op(const ggml_tensor * node) {
+    return node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
+}
+
+// states the splits of a graph whose nodes all have a backend: a split starts where the backend changes, and its
+// inputs are the tensors its nodes read that its backend cannot address and no earlier split on the backend copied
+static bool state_splits(ggml_backend_sched_t sched, ggml_cgraph * graph, caller * c) {
+    const int n_nodes = ggml_graph_n_nodes(graph);
+    std::vector<ggml_backend_sched_stated_split> splits;
+    std::vector<std::vector<ggml_backend_sched_stated_input>> inputs;
+    std::map<std::pair<ggml_tensor *, ggml_backend_t>, bool> copied;
+    for (int i = 0; i < n_nodes; i++) {
+        ggml_tensor * node = ggml_graph_node(graph, i);
+        if (is_view_op(node)) {
+            continue;
+        }
+        ggml_backend_t reader = ggml_backend_sched_get_tensor_backend(sched, node);
+        if (splits.empty() || splits.back().backend != reader) {
+            if (!splits.empty()) {
+                splits.back().i_end = i;
+            }
+            splits.push_back({ reader, splits.empty() ? 0 : i, n_nodes, nullptr, 0 });
+            inputs.emplace_back();
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            ggml_tensor * src = node->src[j];
+            if (src == nullptr) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = storage_buft(sched, src);
+            if (buft == nullptr || ggml_backend_supports_buft(reader, buft) || copied[{ src, reader }]) {
+                continue;
+            }
+            copied[{ src, reader }] = true;
+            inputs.back().push_back({ src, true });
+        }
+    }
+    if (c->splits == SPLITS_STATED_NO_INPUT) {
+        inputs.back().clear();
+    }
+    for (size_t s = 0; s < splits.size(); s++) {
+        splits[s].inputs   = inputs[s].data();
+        splits[s].n_inputs = (int) inputs[s].size();
+    }
+    c->n_stated = (int) splits.size();
+    // splits out of order are refused
+    if (splits.size() > 1) {
+        std::vector<ggml_backend_sched_stated_split> swapped = { splits[1], splits[0] };
+        CHECK(!ggml_backend_sched_set_splits(sched, swapped.data(), 2));
+    }
+    return ggml_backend_sched_set_splits(sched, splits.data(), (int) splits.size());
+}
+
 static bool place(ggml_backend_sched_t sched, ggml_cgraph * graph, void * user_data) {
     auto * c = static_cast<caller *>(user_data);
     for (int i = 0; i < graph->n_leafs; i++) {
         ggml_tensor * leaf = graph->leafs[i];
         if (leaf->flags & GGML_TENSOR_FLAG_INPUT) {
             ggml_backend_sched_set_tensor_backend(sched, leaf, c->cpu);
+        } else if (c->splits != SPLITS_DERIVED) {
+            ggml_backend_buffer_type_t buft = storage_buft(sched, leaf);
+            ggml_backend_sched_set_tensor_backend(sched, leaf, buft == nullptr || ggml_backend_supports_buft(c->backend, buft) ? c->backend : c->cpu);
         }
     }
     for (int i = 0; i < ggml_graph_n_nodes(graph); i++) {
@@ -106,6 +172,8 @@ static bool place(ggml_backend_sched_t sched, ggml_cgraph * graph, void * user_d
         if (node->view_src) {
             if (ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched, node->view_src)) {
                 ggml_backend_sched_set_tensor_backend(sched, node, b);
+            } else if (c->splits != SPLITS_DERIVED) {
+                ggml_backend_sched_set_tensor_backend(sched, node, c->backend);
             }
             continue;
         }
@@ -139,7 +207,7 @@ static bool place(ggml_backend_sched_t sched, ggml_cgraph * graph, void * user_d
             c->n_copies++;
         }
     }
-    return true;
+    return c->splits == SPLITS_DERIVED || state_splits(sched, graph, c);
 }
 
 static size_t align_to(size_t n, size_t a) {
@@ -366,6 +434,47 @@ static void test_backend(ggml_backend_t backend) {
         ggml_free(g.ctx);
         ggml_free(c.ctx_copies);
         c.ctx_copies = ggml_init(cparams);
+    }
+
+    // a caller that states the splits: the scheduler takes them and the graph computes the same
+    {
+        c.mode = ALLOC_PACKED;
+        test_graph derived = build_graph(w);
+        CHECK(ggml_backend_sched_split_graph(sched, derived.graph));
+        const int n_derived = ggml_backend_sched_get_n_splits(sched);
+        ggml_backend_sched_reset(sched);
+        ggml_free(derived.ctx);
+        ggml_free(c.ctx_copies);
+        c.ctx_copies = ggml_init(cparams);
+
+        c.splits = SPLITS_STATED;
+        test_graph g = build_graph(w);
+        std::vector<float> out;
+        CHECK(compute(sched, g, out));
+        CHECK(out == ref);
+        CHECK(c.n_stated == n_derived);
+        CHECK(ggml_backend_sched_get_n_splits(sched) == n_derived);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, g.h) == cpu);
+        printf("  stated: %d splits\n", c.n_stated);
+        // outside the place callback no split is stated
+        ggml_backend_sched_stated_split one = { backend, 0, ggml_graph_n_nodes(g.graph), nullptr, 0 };
+        CHECK(!ggml_backend_sched_set_splits(sched, &one, 1));
+        ggml_backend_sched_reset(sched);
+        ggml_free(g.ctx);
+        ggml_free(c.ctx_copies);
+        c.ctx_copies = ggml_init(cparams);
+
+        // a stated split that leaves out a tensor its nodes cannot address fails
+        if (!on_cpu) {
+            c.splits = SPLITS_STATED_NO_INPUT;
+            test_graph missing = build_graph(w);
+            CHECK(!ggml_backend_sched_split_graph(sched, missing.graph));
+            ggml_backend_sched_reset(sched);
+            ggml_free(missing.ctx);
+            ggml_free(c.ctx_copies);
+            c.ctx_copies = ggml_init(cparams);
+        }
+        c.splits = SPLITS_DERIVED;
     }
 
     // refusals fail the allocation
