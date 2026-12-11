@@ -1683,6 +1683,12 @@ static bool ggml_backend_sched_take_stated_splits(ggml_backend_sched_t sched, st
                 GGML_LOG_ERROR("%s: node %d (%s) is not on the backend of the split stated for it\n", __func__, i, node->name);
                 return false;
             }
+            // an in-place result is written to the buffer it views
+            if (node->view_src != NULL && !ggml_backend_sched_buffer_supported(sched, node->view_src, cur_backend_id)) {
+                GGML_LOG_ERROR("%s: node %d (%s) writes in place to %s, which %s cannot address\n", __func__, i, node->name,
+                    node->view_src->name, ggml_backend_name(sched->backends[cur_backend_id]));
+                return false;
+            }
             for (int j = 0; j < GGML_MAX_SRC; j++) {
                 struct ggml_tensor * src = node->src[j];
                 if (src == NULL) {
@@ -3253,6 +3259,16 @@ bool ggml_backend_sched_set_splits(ggml_backend_sched_t sched, const struct ggml
             splits[s].n_inputs < 0 || (splits[s].n_inputs > 0 && splits[s].inputs == NULL)) {
             GGML_LOG_ERROR("%s: split %d is not stated in order on a backend of the scheduler\n", __func__, s);
             return false;
+        }
+        for (int k = 0; k < splits[s].n_inputs; k++) {
+            bool stated = splits[s].inputs[k].tensor != NULL;
+            for (int l = 0; l < k && stated; l++) {
+                stated = splits[s].inputs[l].tensor != splits[s].inputs[k].tensor;
+            }
+            if (!stated) {
+                GGML_LOG_ERROR("%s: input %d of split %d is no tensor, or is stated twice\n", __func__, k, s);
+                return false;
+            }
         }
         i_next = splits[s].i_end;
     }
