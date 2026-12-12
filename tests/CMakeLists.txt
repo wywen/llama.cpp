@@ -571,3 +571,12 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# tests/sched-driver.h cuts a split's graph into views for the eval callback (ggml-impl.h)
+foreach(sched_driver_test
+        test-alloc test-graph-variant test-memory-buft test-plan-context
+        test-sched-caller-alloc test-sched-graph-rewrite test-sched-split-compute)
+    if (TARGET ${sched_driver_test})
+        target_include_directories(${sched_driver_test} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    endif()
+endforeach()
