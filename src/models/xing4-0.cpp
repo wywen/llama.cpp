@@ -387,11 +387,15 @@ llama_model_xing4_0::graph_mtp::graph_mtp(const llama_model & model, const llm_g
             : model.output_norm;
     GGML_ASSERT(head_norm_w && "xing4_0 MTP: missing both nextn.shared_head_norm and output_norm");
 
+    // a masked h_nextn holds the output rows alone, as the trunk's does
+    if (crop_before_nextn(inp_out_ids)) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
-    if (inp_out_ids) {
+    if (crop_after_nextn(inp_out_ids)) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
     cb(cur, "mtp_shared_head_norm", -1);
