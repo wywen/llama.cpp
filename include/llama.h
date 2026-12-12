@@ -476,15 +476,14 @@ extern "C" {
         // the current one cannot serve), right after creating it and before the scheduler splits, reserves, measures
         // or computes any graph; a scheduler that the context reuses keeps what the callback installed on it
         // `ctx` is the context that owns `sched`, which may still be under construction: identify it, do not query it
-        // its purpose is to install the scheduler's callbacks (ggml_backend_sched_set_graph_prepare_callback,
-        // ggml_backend_sched_set_graph_rewrite_callback) and its caller
-        // allocator (ggml_backend_sched_set_caller_alloc); returning false fails the context's creation or reserve
+        // its purpose is to install the scheduler's driver (ggml_backend_sched_set_driver), which then runs every
+        // graph of the context; returning false fails the context's creation or reserve
         // a graph rewrite runs on every graph that the scheduler reserves, measures or allocates, each time after llama
         // builds it; a graph that llama reuses without building it again keeps its rewritten nodes and is not passed to
         // the rewrite again. A graph llama reserves or measures is rewritten for GGML_BACKEND_SCHED_REWRITE_RESERVE, a
         // graph llama computes for GGML_BACKEND_SCHED_REWRITE_ALLOC. The rewrite must not replace the input tensors or the output tensors (logits, embeddings, sampled
         // tokens) that llama reads and writes: it may rewire their readers, or change such a tensor's op and srcs in place
-        // a caller allocator with a measure belongs only on a context that allocates nothing (a plan context, see
+        // a driver with a measure belongs only on a context that allocates nothing (a plan context, see
         // llama_init_plan_from_model, or a model loaded without allocation), which then hands every graph it reserves to
         // measure and allocates none
         bool (*cb_sched_new)(ggml_backend_sched_t sched, struct llama_context * ctx, void * user_data);

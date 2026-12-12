@@ -410,39 +410,11 @@ extern "C" {
     // `graph_size_changed` is true if the graph size changed since the last allocation
     typedef void (*ggml_backend_sched_realloc_callback)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
-    // Callback once per graph compute, after the graph is split and allocated and before any split is computed
-    // unlike the eval callback it does not run per node, so it does not prevent op fusion
-    typedef void (*ggml_backend_sched_graph_compute_callback)(ggml_backend_sched_t sched, void * user_data);
-
-    // Callback once per graph compute, after the first split is submitted or when the submission fails before that
-    typedef void (*ggml_backend_sched_graph_submit_callback)(ggml_backend_sched_t sched, enum ggml_status status, void * user_data);
-
-    // Callback that computes `graph` on `backend` in place of ggml_backend_graph_compute_async. The scheduler calls it
-    // for every graph it would hand a backend while computing splits: each split's graph, or, with an eval callback, each
-    // view of a split between the nodes the eval callback asks for. `split_id` is the split's index and `first` the index
-    // in the split's graph of `graph`'s first node. A status other than GGML_STATUS_SUCCESS fails the compute as a
-    // failing backend compute does. The callback may compute the graph itself or call ggml_backend_graph_compute_async.
-    typedef enum ggml_status (*ggml_backend_sched_split_compute_callback)(
-            ggml_backend_sched_t sched, int split_id, int first,
-            ggml_backend_t backend, struct ggml_cgraph * graph, void * user_data);
-
-    // Callback that runs the splits of a graph in place of the scheduler's split loop. The scheduler calls it once per
-    // graph compute, after the graph compute callback, when it has no eval callback and no pipeline parallelism.
-    // Return true with the compute's status in `status`, or false to leave the splits to the scheduler's loop.
-    // The callback runs the loop's steps with the ggml_backend_sched_split_* functions below, and reports the first
-    // split's submission with ggml_backend_sched_graph_submitted.
-    typedef bool (*ggml_backend_sched_graph_run_callback)(ggml_backend_sched_t sched, enum ggml_status * status, void * user_data);
-
     // The inputs of a split that the split loop copies, by when it copies them
     enum ggml_backend_sched_input_kind {
         GGML_BACKEND_SCHED_INPUT_HOST_WEIGHT, // a weight in host memory, copied last
         GGML_BACKEND_SCHED_INPUT_OTHER,
     };
-
-    // Callback once per allocated graph, after every tensor has its address and before the inputs are set
-    // returning false fails ggml_backend_sched_alloc_graph
-    // a graph that is computed again without ggml_backend_sched_alloc_graph needs ggml_backend_sched_prepare_graph
-    typedef bool (*ggml_backend_sched_graph_prepare_callback)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, void * user_data);
 
     // What the scheduler rewrites a graph for
     enum ggml_backend_sched_rewrite_purpose {
@@ -456,34 +428,16 @@ extern "C" {
         GGML_BACKEND_SCHED_REWRITE_PLAN,
     };
 
-    // Callback that rewrites a graph in place before the scheduler splits it
-    // it runs at the start of ggml_backend_sched_alloc_graph, ggml_backend_sched_reserve, ggml_backend_sched_reserve_size
-    // and ggml_backend_sched_split_graph, so a reserved compute buffer is planned for the rewritten graph;
-    // returning false fails the call
-    // the callback may add nodes with ggml_build_forward_expand, change the srcs and op params of nodes, and remove a
-    // node by setting its entry in ggml_graph_nodes(graph) to NULL, and assign a node's backend with
-    // ggml_backend_sched_set_tensor_backend, which the split keeps unless a caller allocator places the node; the tensors it adds come from a ggml_context that the caller owns and keeps alive while the
-    // graph is in use; the graph's node capacity bounds the nodes it can add
-    // after the callback returns, the scheduler moves each node that is out of order to just before its first reader,
-    // keeping the relative order of the other nodes, and recounts the uses of each tensor; the call fails if a node
-    // reads a tensor that is neither a node nor a leaf of the graph
-    // the callback sees a graph each time it is allocated or reserved: a graph that is passed again keeps the
-    // nodes of an earlier rewrite, so the callback must recognize a graph that it has already rewritten
-    // a graph that is computed again without ggml_backend_sched_alloc_graph is not rewritten again
-    // `purpose` says what the rewritten graph is for, so a callback can rewrite a graph whose compute buffers are
-    // reserved differently from one that is about to be computed
-    typedef bool (*ggml_backend_sched_graph_rewrite_callback)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, enum ggml_backend_sched_rewrite_purpose purpose, void * user_data);
-
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
 
     // Initialize backend buffers from a measure graph
     // both split the graph with the backends assigned to its nodes before the call (reset the scheduler before building
-    // the graph) and by the graph-rewrite callback, and leave the scheduler reset
-    // both return false if the graph-rewrite callback fails; under a caller allocator that measures, neither allocates
-    // (see ggml_backend_sched_caller_alloc.measure)
-    // under a caller allocator, ggml_backend_sched_reserve_size reports for each backend the compute buffers the caller
+    // the graph) and by the driver's rewrite, and leave the scheduler reset
+    // both return false if the driver's rewrite fails; under a driver that measures, neither allocates
+    // (see ggml_backend_sched_driver.measure)
+    // under a driver that allocates, ggml_backend_sched_reserve_size reports for each backend the compute buffers the caller
     // gave it (see ggml_backend_sched_get_buffer_size)
     GGML_API bool                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
@@ -503,8 +457,8 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 
-    // Split graph without allocating it (returns false if the graph-rewrite callback fails, or a caller allocator
-    // refuses the graph, see ggml_backend_sched_set_caller_alloc)
+    // Split graph without allocating it (returns false if the driver's rewrite fails, or its place refuses the
+    // graph, see ggml_backend_sched_set_driver)
     // afterwards ggml_backend_sched_get_graph is the graph in the order the backends compute it: each split's nodes as
     // its backend's graph_optimize ordered them, after the copies of the split's inputs, and a view node after each node
     // until which a backend asked a tensor to stay allocated
@@ -522,15 +476,12 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
     // Set a callback to be called for each resulting node during graph compute
+    // a driver's run serves it, see ggml_backend_sched_get_eval_callback
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
-    GGML_API void                 ggml_backend_sched_set_graph_compute_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_compute_callback callback, void * user_data);
-    GGML_API void                 ggml_backend_sched_set_graph_submit_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_submit_callback callback, void * user_data);
-    // NULL computes each split with ggml_backend_graph_compute_async (the default)
-    GGML_API void                 ggml_backend_sched_set_split_compute_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_compute_callback callback, void * user_data);
-    // NULL runs the splits with the scheduler's loop (the default)
-    GGML_API void                 ggml_backend_sched_set_graph_run_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_run_callback callback, void * user_data);
+    // The eval callback and, in `user_data`, its user data; NULL without one
+    GGML_API ggml_backend_sched_eval_callback ggml_backend_sched_get_eval_callback(ggml_backend_sched_t sched, void ** user_data);
 
-    // The steps of the split loop, for a graph run callback. The loop takes the splits in order, and for each one:
+    // The steps of the split loop, for a driver's run. The loop takes the splits in order, and for each one:
     // begin, the copies that are not host weights, a synchronize of the split backend if one of them reads host
     // memory later, prefetch, the host weight copies, then the compute.
     GGML_API ggml_backend_t       ggml_backend_sched_get_split_backend(ggml_backend_sched_t sched, int split_id);
@@ -543,64 +494,101 @@ extern "C" {
     // ggml_backend_synchronize on the split backend before that memory can be written again, as the loop does after
     // the copies that are not host weights
     GGML_API bool                 ggml_backend_sched_split_copy(ggml_backend_sched_t sched, int split_id, const struct ggml_tensor * copy, bool * host_read_pending);
+    // Copies every input of `kind` the loop copies for the split, in the loop's order. Returns true if one of the
+    // copies reads host memory later, see ggml_backend_sched_split_copy
+    GGML_API bool                 ggml_backend_sched_split_copy_inputs(ggml_backend_sched_t sched, int split_id, enum ggml_backend_sched_input_kind kind);
     GGML_API void                 ggml_backend_sched_split_prefetch(ggml_backend_sched_t sched, int split_id);
-    // Computes the graph of the split as the loop does: with the split compute callback, if one is set
-    GGML_API enum ggml_status     ggml_backend_sched_split_compute(ggml_backend_sched_t sched, int split_id);
-    // Calls the graph submit callback, if one is set
-    GGML_API void                 ggml_backend_sched_graph_submitted(ggml_backend_sched_t sched, enum ggml_status status);
-    GGML_API void                 ggml_backend_sched_set_graph_prepare_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_prepare_callback callback, void * user_data);
-    GGML_API void                 ggml_backend_sched_set_graph_rewrite_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_rewrite_callback callback, void * user_data);
+    // Computes `graph` on `backend`: the nodes of split `split_id` from its node `first` on. A status other than
+    // GGML_STATUS_SUCCESS fails the compute as a failing backend compute does
+    typedef enum ggml_status (*ggml_backend_sched_compute_callback)(
+            ggml_backend_sched_t sched, int split_id, int first,
+            ggml_backend_t backend, struct ggml_cgraph * graph, void * user_data);
+    // Computes the split as the loop does: its graph whole or, with an eval callback, in views between the nodes the
+    // callback asks for, each handed to `compute` (NULL: ggml_backend_graph_compute_async on the split's backend)
+    GGML_API enum ggml_status     ggml_backend_sched_split_compute(ggml_backend_sched_t sched, int split_id, ggml_backend_sched_compute_callback compute, void * user_data);
 
-    // Runs the graph-rewrite callback, if one is set, on a graph for `purpose` and restores its invariants, as a reserve
+    // Runs the driver's rewrite, if it has one, on a graph for `purpose` and restores its invariants, as a reserve
     // or an allocation does before it splits the graph; the graph is not split, placed or allocated
-    // returns false if the callback fails or the rewritten graph reads a tensor that is neither a node nor a leaf of it
+    // returns false if the rewrite fails or the rewritten graph reads a tensor that is neither a node nor a leaf of it
     GGML_API bool                 ggml_backend_sched_rewrite_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, enum ggml_backend_sched_rewrite_purpose purpose);
 
     //
-    // Caller allocation: a scheduler with a caller allocator does not run its graph allocator. The caller places the
-    // nodes of each graph, names the copies of the tensors a backend reads from another, and gives every tensor of
-    // the split graph its memory in compute buffers the caller owns.
+    // Driver: the caller's side of a scheduler. A scheduler with a driver runs no split loop of its own: the driver
+    // runs every graph. A driver that places and allocates also takes the scheduler's graph allocator's place: it
+    // places the nodes of each graph, names the copies of the tensors a backend reads from another, and gives every
+    // tensor of the split graph its memory in compute buffers the caller owns.
     //
 
     // the most compute buffers a caller gives one buffer type
 #define GGML_SCHED_MAX_CALLER_BUFFERS 16
 
-    struct ggml_backend_sched_caller_alloc {
-        // after the graph-rewrite callback and before the graph is split: the caller assigns a backend to the nodes with
-        // ggml_backend_sched_set_tensor_backend (and may state the splits, see ggml_backend_sched_set_splits), and names
-        // with ggml_backend_sched_set_tensor_copy the copy of each tensor
+    struct ggml_backend_sched_driver {
+        // optional. Rewrites a graph in place before the scheduler splits it
+        // it runs at the start of ggml_backend_sched_alloc_graph, ggml_backend_sched_reserve,
+        // ggml_backend_sched_reserve_size and ggml_backend_sched_split_graph, so a reserved compute buffer is planned
+        // for the rewritten graph; returning false fails the call
+        // it may add nodes with ggml_build_forward_expand, change the srcs and op params of nodes, and remove a
+        // node by setting its entry in ggml_graph_nodes(graph) to NULL, and assign a node's backend with
+        // ggml_backend_sched_set_tensor_backend, which the split keeps unless `place` places the node; the tensors it
+        // adds come from a ggml_context that the caller owns and keeps alive while the graph is in use; the graph's
+        // node capacity bounds the nodes it can add
+        // after it returns, the scheduler moves each node that is out of order to just before its first reader,
+        // keeping the relative order of the other nodes, and recounts the uses of each tensor; the call fails if a node
+        // reads a tensor that is neither a node nor a leaf of the graph
+        // it sees a graph each time it is allocated or reserved: a graph that is passed again keeps the nodes of an
+        // earlier rewrite, so it must recognize a graph that it has already rewritten
+        // a graph that is computed again without ggml_backend_sched_alloc_graph is not rewritten again
+        // `purpose` says what the rewritten graph is for, so a graph whose compute buffers are reserved can be
+        // rewritten differently from one that is about to be computed
+        bool (*rewrite)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, enum ggml_backend_sched_rewrite_purpose purpose, void * user_data);
+        // optional, set together with `alloc`. After `rewrite` and before the graph is split: the driver assigns a
+        // backend to the nodes with ggml_backend_sched_set_tensor_backend (and may state the splits, see
+        // ggml_backend_sched_set_splits), and names with ggml_backend_sched_set_tensor_copy the copy of each tensor
         // a split reads on a backend that cannot address it; returning false fails the call
         bool (*place)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, void * user_data);
-        // after the graph is split, with the graph the backends compute (ggml_backend_sched_get_graph): the caller gives
-        // each of its tensors that views nothing and has no memory its memory with ggml_backend_sched_alloc_tensor; the
-        // scheduler then sets up the views, and fails the call if a tensor is left without memory or the callback
-        // returns false
+        // optional, set together with `place`: the scheduler then does not run its graph allocator. After the graph is
+        // split, with the graph the backends compute (ggml_backend_sched_get_graph): the driver gives each of its
+        // tensors that views nothing and has no memory its memory with ggml_backend_sched_alloc_tensor; the scheduler
+        // then sets up the views, and fails the call if a tensor is left without memory or `alloc` returns false
         // `reserve` is true for ggml_backend_sched_reserve and ggml_backend_sched_reserve_size, whose tensors keep the
         // memory given to them
         bool (*alloc)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool reserve, void * user_data);
-        void * user_data;
-        // optional; NULL reserves through alloc. When set, ggml_backend_sched_reserve and ggml_backend_sched_reserve_size
-        // allocate nothing: after the graph is split, they hand the graph the backends compute
-        // (ggml_backend_sched_get_graph) to measure in place of alloc, and leave every tensor without memory.
+        // optional, with `alloc`; NULL reserves through `alloc`. When set, ggml_backend_sched_reserve and
+        // ggml_backend_sched_reserve_size allocate nothing: after the graph is split, they hand the graph the backends
+        // compute (ggml_backend_sched_get_graph) to measure in place of `alloc`, and leave every tensor without memory.
         // ggml_backend_sched_split_graph and ggml_backend_sched_alloc_graph are unaffected.
         // Returning false fails the call
         bool (*measure)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, void * user_data);
+        // optional. Once per allocated graph, after every tensor has its address and before the inputs are set;
+        // returning false fails ggml_backend_sched_alloc_graph
+        // a graph that is computed again without ggml_backend_sched_alloc_graph needs ggml_backend_sched_prepare_graph
+        bool (*prepare)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, void * user_data);
+        // required. Runs the splits of the allocated graph, once per graph compute, in place of the scheduler's split
+        // loop, and returns the compute's status as ggml_backend_sched_graph_compute_async does: once every split is
+        // submitted. It runs the loop's steps with the ggml_backend_sched_split_* functions above; a run that does
+        // not compute a split with ggml_backend_sched_split_compute serves the eval callback
+        // (ggml_backend_sched_get_eval_callback) itself
+        enum ggml_status (*run)(ggml_backend_sched_t sched, void * user_data);
+        void * user_data;
     };
 
-    // Sets the caller allocator, or with NULL hands allocation back to the graph allocator; resets the scheduler and
-    // forgets the compute buffers of an earlier caller allocator
-    // returns false, changing nothing, for a scheduler with more than one copy of its inputs (pipeline parallelism)
-    GGML_API bool                 ggml_backend_sched_set_caller_alloc(ggml_backend_sched_t sched, const struct ggml_backend_sched_caller_alloc * alloc);
+    // Sets the driver, or with NULL hands the scheduler its own split loop and graph allocator back; resets the
+    // scheduler and forgets the compute buffers of an earlier driver
+    // returns false, changing nothing, for a driver without `run`, for one with only one of `place` and `alloc` or
+    // with `measure` and no `alloc`, and for a scheduler with more than one copy of its inputs (pipeline parallelism)
+    GGML_API bool                 ggml_backend_sched_set_driver(ggml_backend_sched_t sched, const struct ggml_backend_sched_driver * driver);
+    // The user data of the scheduler's driver, NULL without one
+    GGML_API void *               ggml_backend_sched_get_driver_user_data(ggml_backend_sched_t sched);
 
-    // The compute buffers of buffer type `buft` a caller allocator allocates in, as chunks 0 to n_buffers - 1; replaces
+    // The compute buffers of buffer type `buft` a driver allocates in, as chunks 0 to n_buffers - 1; replaces
     // earlier ones. They serve every backend whose compute buffer type (ggml_backend_sched_get_buffer_type) is `buft`,
     // and stay owned by the caller, which keeps them alive while the scheduler uses them
-    // returns false, changing nothing, without a caller allocator, for a buffer of another type, or past
+    // returns false, changing nothing, without a driver that allocates, for a buffer of another type, or past
     // GGML_SCHED_MAX_CALLER_BUFFERS buffers
     GGML_API bool                 ggml_backend_sched_set_compute_buffers(ggml_backend_sched_t sched, ggml_backend_buffer_type_t buft, ggml_backend_buffer_t * buffers, int n_buffers);
 
     // Names `copy` as the copy of `tensor` that the nodes on `backend` read: a tensor of the layout of `tensor`, without
-    // memory, that the caller allocator gives memory like any other. Call it from the place callback; the copy lasts
+    // memory, that the driver gives memory like any other. Call it from the driver's `place`; the copy lasts
     // until the scheduler is reset. A split that reads a tensor its backend cannot address fails without a named copy
     GGML_API void                 ggml_backend_sched_set_tensor_copy(ggml_backend_sched_t sched, struct ggml_tensor * tensor, ggml_backend_t backend, struct ggml_tensor * copy);
 
@@ -621,24 +609,24 @@ extern "C" {
         int n_inputs;
     };
 
-    // States the splits of the graph being placed. Call it from the place callback. The scheduler then takes the
+    // States the splits of the graph being placed. Call it from the driver's `place`. The scheduler then takes the
     // splits and the backends as stated and assigns none itself: every node and leaf of the graph has a backend
     // (ggml_backend_sched_set_tensor_backend), the splits are in order and hold every node between them, the nodes of
     // a split that are not view ops are on its backend, which addresses the buffer one writes in place, and every
     // tensor one of them reads that its backend cannot address is an input, with a named copy
     // (ggml_backend_sched_set_tensor_copy), of that split or of an earlier one on the backend. The split fails where
     // the statement does not hold.
-    // returns false, stating nothing, outside the place callback, for splits that are not in order, or for a split
+    // returns false, stating nothing, outside the driver's `place`, for splits that are not in order, or for a split
     // that states an input twice
     GGML_API bool                 ggml_backend_sched_set_splits(ggml_backend_sched_t sched, const struct ggml_backend_sched_stated_split * splits, int n_splits);
 
     // Gives `tensor` its memory at `offset` of compute buffer `chunk` of its backend's buffer type. Call it from the
-    // alloc callback, for a tensor of the split graph that views nothing and has no memory
+    // driver's `alloc`, for a tensor of the split graph that views nothing and has no memory
     // returns false, changing nothing, past the buffer's end, at an offset its alignment does not admit, for a chunk the
     // caller did not give, or for a tensor that has no backend or already has memory
     GGML_API bool                 ggml_backend_sched_alloc_tensor(ggml_backend_sched_t sched, struct ggml_tensor * tensor, int chunk, size_t offset);
 
-    // Call the graph-prepare callback for a graph that is already allocated (returns true if none is set)
+    // Calls the driver's `prepare` for a graph that is already allocated (returns true if it has none)
     GGML_API bool                 ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
     // Set a callback to be called when the inputs weights of a split are being copied

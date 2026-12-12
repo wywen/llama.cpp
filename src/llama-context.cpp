@@ -2097,7 +2097,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
-        // the reused graph keeps its tensor addresses, the prepare callback still sees it before the inputs are written
+        // the reused graph keeps its tensor addresses, the driver's prepare still sees it before the inputs are written
         if (!ggml_backend_sched_prepare_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to prepare graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -3389,7 +3389,7 @@ ggml_cgraph * llama_context::graph_reserve(
             return nullptr;
         }
     } else if (no_alloc) {
-        // a context that allocates nothing sizes the compute buffers, or hands the graph to a caller allocator's measure
+        // a context that allocates nothing sizes the compute buffers, or hands the graph to a driver's measure
         std::vector<size_t> sizes_unused;
         if (!sizes) {
             sizes_unused.resize(ggml_backend_sched_get_n_backends(sched.get()));

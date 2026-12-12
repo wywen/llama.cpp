@@ -3,6 +3,7 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 #include "../ggml/src/ggml-impl.h"
+#include "sched-driver.h"
 #include "ggml.h"
 
 #include <algorithm>
@@ -642,11 +643,15 @@ static void test_sched_prepare_callback() {
     ggml_set_output(out);
     ggml_build_forward_expand(graph, out);
 
-    // without callbacks both entry points succeed
+    // without a driver both entry points succeed
     GGML_ASSERT(ggml_backend_sched_prepare_graph(sched.get(), graph));
 
     sched_callback_state state;
-    ggml_backend_sched_set_graph_prepare_callback(sched.get(), sched_prepare_callback, &state);
+    ggml_backend_sched_driver driver = {};
+    driver.prepare   = sched_prepare_callback;
+    driver.run       = sched_driver_run;
+    driver.user_data = &state;
+    GGML_ASSERT(ggml_backend_sched_set_driver(sched.get(), &driver));
 
     // fires once per allocation, after the tensors have addresses
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
@@ -669,8 +674,8 @@ static void test_sched_prepare_callback() {
     GGML_ASSERT(!ggml_backend_sched_prepare_graph(sched.get(), graph));
     GGML_ASSERT(state.n_prepare == 4);
 
-    // a cleared callback is no longer invoked
-    ggml_backend_sched_set_graph_prepare_callback(sched.get(), nullptr, nullptr);
+    // a cleared driver is no longer invoked
+    GGML_ASSERT(ggml_backend_sched_set_driver(sched.get(), nullptr));
     GGML_ASSERT(ggml_backend_sched_prepare_graph(sched.get(), graph));
     GGML_ASSERT(state.n_prepare == 4);
 }

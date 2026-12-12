@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "../ggml/src/ggml-impl.h"
+#include "sched-driver.h"
 
 #include <cmath>
 #include <cstdio>
@@ -173,7 +174,7 @@ static void test_backend(ggml_backend_t backend) {
         ggml_backend_tensor_get(g.z, z.data(), 0, sizeof(float)*N_X);
     };
 
-    // with no callback the graph is not changed
+    // with no driver the graph is not changed
     std::vector<float> y_ref, z_ref;
     {
         test_graph g = build_graph(x);
@@ -192,7 +193,11 @@ static void test_backend(ggml_backend_t backend) {
     ggml_init_params rparams = { 64*ggml_tensor_overhead(), nullptr, true };
     rewrite_state state;
     state.ctx = ggml_init(rparams);
-    ggml_backend_sched_set_graph_rewrite_callback(sched, rewrite_scale, &state);
+    ggml_backend_sched_driver driver = {};
+    driver.rewrite   = rewrite_scale;
+    driver.run       = sched_driver_run;
+    driver.user_data = &state;
+    CHECK(ggml_backend_sched_set_driver(sched, &driver));
 
     // the reserve sees the rewritten graph, so allocating a rewritten graph does not grow the compute buffer
     {
@@ -326,8 +331,8 @@ static void test_backend(ggml_backend_t backend) {
         ggml_free(g.ctx);
     }
 
-    // a cleared callback leaves the graph as llama built it
-    ggml_backend_sched_set_graph_rewrite_callback(sched, nullptr, nullptr);
+    // a cleared driver leaves the graph as llama built it
+    CHECK(ggml_backend_sched_set_driver(sched, nullptr));
     {
         const int n_calls = state.n_calls;
         test_graph g = build_graph(x);
