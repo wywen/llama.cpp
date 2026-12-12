@@ -373,6 +373,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     set_tests_properties(test-swa-ring-placement PROPERTIES FIXTURES_REQUIRED generate-models)
 
+    # Requires a caller-supplied MTP target with one appended head; build it without registering a CTest.
+    llama_build(test-mtp-deferred-catch-up.cpp)
 endif()
 
 llama_build(test-fusion.cpp)

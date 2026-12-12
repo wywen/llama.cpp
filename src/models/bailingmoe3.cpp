@@ -500,12 +500,18 @@ llama_model_bailingmoe3::graph_mtp::graph_mtp(const llm_graph_params & params) :
             nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
     cur = ggml_add(ctx0, moe, shared);
     cur = ggml_add(ctx0, cur, ffn_inp);
+    // a masked h_nextn holds the output rows alone, as the trunk's does
+    if (crop_before_nextn(inp_out_ids)) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cur = build_norm(cur, layer.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, -1);
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    if (crop_after_nextn(inp_out_ids)) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
