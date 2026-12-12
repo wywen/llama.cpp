@@ -1,7 +1,9 @@
 #pragma once
 
 // The run of a scheduler driver for tests: the scheduler's split loop, made from each split's plan
-// (ggml_backend_sched_get_split_*) as a caller's driver makes it. It reads nothing ahead for the split after.
+// (ggml_backend_sched_get_split_*) as a caller's driver makes it. It takes the loop's plain routes only: it reads
+// nothing ahead for the split after, and waits for the split's backend before each copy where the loop would
+// queue a host input on a backend that orders the write with its computes (fast_async_host_input).
 
 #include "ggml-backend.h"
 #include "ggml-impl.h"
