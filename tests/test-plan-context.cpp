@@ -1,7 +1,7 @@
 // Checks that a plan context (llama_init_plan_from_model) reserves the graphs a real context reserves, and allocates
 // nothing.
 //
-// For every generated model of the architectures below, on the CPU, a plan context with a caller allocator that
+// For every generated model of the architectures below, on the CPU, a plan context with a driver that
 // measures and a real context of the same parameters make the same calls: creation, the extent and plain reserves of
 // llama_graph_reserve and its variants, with outputs and with none, llama_sched_reserve_now once backend samplers
 // attach, and a reserve of no output with them; and likewise an MTP context reading each, where the model has a NextN
@@ -19,6 +19,7 @@
 #include "../src/llama-model.h"
 
 #include "ggml-backend.h"
+#include "sched-driver.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -248,7 +249,7 @@ size_t compute_bytes(const llama_context & ctx) {
     return total;
 }
 
-// a model on the CPU alone: the test caller allocator places nothing, so it names no copies between devices
+// a model on the CPU alone: the test driver places nothing, so it names no copies between devices
 llama_model_ptr load_model(const std::string & path, bool load_mtp) {
     llama_model_params params = llama_model_default_params();
     static ggml_backend_dev_t no_devices[] = { nullptr };
@@ -272,8 +273,11 @@ const context_case context_cases[] = {
 };
 
 bool install_rewrite(ggml_backend_sched_t sched, llama_context * /*ctx*/, void * user_data) {
-    ggml_backend_sched_set_graph_rewrite_callback(sched, rewrite_graph, user_data);
-    return true;
+    ggml_backend_sched_driver driver = {};
+    driver.rewrite   = rewrite_graph;
+    driver.run       = sched_driver_run;
+    driver.user_data = user_data;
+    return ggml_backend_sched_set_driver(sched, &driver);
 }
 
 llama_context_params make_params(const context_case & c, rewrite_state & rewrite) {
@@ -335,7 +339,7 @@ struct sampler_chains {
     }
 };
 
-// a plan context's caller allocator: it places nothing, refuses to allocate, and records each graph handed to measure
+// a plan context's driver: it places nothing, refuses to allocate, and records each graph handed to measure
 // as the context's graph rewrite recorded it before the split
 struct measuring_caller {
     rewrite_state rewrite;
@@ -343,8 +347,12 @@ struct measuring_caller {
     std::vector<std::string> problems;
     size_t n_allocs   = 0;
     ggml_backend_sched_t sched = nullptr; // the last scheduler the context created
-    ggml_backend_sched_caller_alloc calls = {};
+    ggml_backend_sched_driver calls = {};
 };
+
+bool measuring_rewrite(ggml_backend_sched_t sched, ggml_cgraph * graph, ggml_backend_sched_rewrite_purpose purpose, void * user_data) {
+    return rewrite_graph(sched, graph, purpose, &static_cast<measuring_caller *>(user_data)->rewrite);
+}
 
 bool measuring_place(ggml_backend_sched_t /*sched*/, ggml_cgraph * /*graph*/, void * /*user_data*/) {
     return true;
@@ -372,16 +380,20 @@ bool measuring_measure(ggml_backend_sched_t sched, ggml_cgraph * graph, void * u
     return true;
 }
 
-// installs the caller's graph rewrite and caller allocator
+// installs the caller's driver
 bool install_measuring(ggml_backend_sched_t sched, llama_context * /*ctx*/, void * user_data) {
     auto * caller = static_cast<measuring_caller *>(user_data);
     caller->sched = sched;
-    ggml_backend_sched_set_graph_rewrite_callback(sched, rewrite_graph, &caller->rewrite);
-    return ggml_backend_sched_set_caller_alloc(sched, &caller->calls);
+    return ggml_backend_sched_set_driver(sched, &caller->calls);
 }
 
 llama_context_params make_measuring_params(const context_case & c, measuring_caller & caller) {
-    caller.calls = { measuring_place, measuring_alloc, &caller, measuring_measure };
+    caller.calls.rewrite   = measuring_rewrite;
+    caller.calls.place     = measuring_place;
+    caller.calls.alloc     = measuring_alloc;
+    caller.calls.measure   = measuring_measure;
+    caller.calls.run       = sched_driver_run;
+    caller.calls.user_data = &caller;
     llama_context_params params = make_params(c, caller.rewrite);
     params.cb_sched_new           = install_measuring;
     params.cb_sched_new_user_data = &caller;

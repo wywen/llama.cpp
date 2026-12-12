@@ -1,4 +1,4 @@
-// the backend scheduler with a caller allocator: the caller places the nodes, names the copies and gives each tensor
+// the backend scheduler with a driver that allocates: the caller places the nodes, names the copies and gives each tensor
 // its memory in its own compute buffers; the graph computes as the graph allocator computes it, bit for bit
 
 #include "ggml.h"
@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "../ggml/src/ggml-impl.h"
+#include "sched-driver.h"
 
 #include <cstdio>
 #include <cstring>
@@ -389,8 +390,20 @@ static void test_backend(ggml_backend_t backend) {
     c.ctx_copies = ggml_init(cparams);
 
     ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 64, false, true);
-    ggml_backend_sched_caller_alloc calls = { place, alloc, &c, nullptr };
-    CHECK(ggml_backend_sched_set_caller_alloc(sched, &calls));
+    ggml_backend_sched_driver calls = {};
+    calls.place     = place;
+    calls.alloc     = alloc;
+    calls.run       = sched_driver_run;
+    calls.user_data = &c;
+    CHECK(ggml_backend_sched_set_driver(sched, &calls));
+    {
+        ggml_backend_sched_driver half = calls;
+        half.alloc = nullptr;
+        CHECK(!ggml_backend_sched_set_driver(sched, &half));
+        half = calls;
+        half.place = nullptr;
+        CHECK(!ggml_backend_sched_set_driver(sched, &half));
+    }
     for (ggml_backend_t b : backends) {
         ggml_backend_buffer_type_t buft = ggml_backend_sched_get_buffer_type(sched, b);
         if (c.buffers.count(buft)) {
@@ -501,15 +514,19 @@ static void test_backend(ggml_backend_t backend) {
         c.name_copies = true;
     }
 
-    // a caller allocator that measures: the reserves measure the split graph in place of allocating it, a split alone
+    // a driver that measures: the reserves measure the split graph in place of allocating it, a split alone
     // measures nothing, and a computed graph is allocated as before
     {
-        ggml_backend_sched_caller_alloc measuring = calls;
+        ggml_backend_sched_driver measuring = calls;
         measuring.measure = measure;
-        CHECK(ggml_backend_sched_set_caller_alloc(sched, &measuring));
-        for (auto & [buft, bufs] : c.buffers) {
-            CHECK(ggml_backend_sched_set_compute_buffers(sched, buft, bufs.data(), (int) bufs.size()));
-        }
+        // a new driver forgets the compute buffers of the one before
+        const auto install = [&](const ggml_backend_sched_driver & driver) {
+            CHECK(ggml_backend_sched_set_driver(sched, &driver));
+            for (auto & [buft, bufs] : c.buffers) {
+                CHECK(ggml_backend_sched_set_compute_buffers(sched, buft, bufs.data(), (int) bufs.size()));
+            }
+        };
+        install(measuring);
         c.mode = ALLOC_PACKED;
 
         c.n_allocs   = 0;
@@ -560,7 +577,9 @@ static void test_backend(ggml_backend_t backend) {
         } else {
             c.keep_assigned = true;
             for (const bool by_rewrite : { false, true }) {
-                ggml_backend_sched_set_graph_rewrite_callback(sched, by_rewrite ? pin_out_to_cpu : nullptr, &c);
+                ggml_backend_sched_driver pinning = measuring;
+                pinning.rewrite = by_rewrite ? pin_out_to_cpu : nullptr;
+                install(pinning);
                 const auto build_pinned = [&]() {
                     test_graph g = build_graph(w);
                     if (!by_rewrite) {
@@ -585,14 +604,14 @@ static void test_backend(ggml_backend_t backend) {
             }
             CHECK(c.n_measures == 6);
             c.keep_assigned = false;
-            ggml_backend_sched_set_graph_rewrite_callback(sched, nullptr, nullptr);
+            install(measuring);
         }
         ggml_free(c.ctx_copies);
         c.ctx_copies = ggml_init(cparams);
     }
 
-    // without the caller allocator the graph allocator runs again
-    CHECK(ggml_backend_sched_set_caller_alloc(sched, nullptr));
+    // without the driver the graph allocator and the scheduler's loop run again
+    CHECK(ggml_backend_sched_set_driver(sched, nullptr));
     {
         test_graph g = build_graph(w);
         ggml_backend_sched_set_tensor_backend(sched, g.h, cpu);
@@ -620,12 +639,13 @@ static void test_backend(ggml_backend_t backend) {
 int main() {
     ggml_backend_load_all();
 
-    // a scheduler with copies of its inputs refuses a caller allocator
+    // a scheduler with copies of its inputs refuses a driver
     {
         ggml_backend_t cpu = ggml_backend_cpu_init();
         ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu, nullptr, 1, 64, true, true);
-        ggml_backend_sched_caller_alloc calls = { place, alloc, nullptr, nullptr };
-        CHECK(ggml_backend_sched_get_n_copies(sched) == 1 || !ggml_backend_sched_set_caller_alloc(sched, &calls));
+        ggml_backend_sched_driver calls = {};
+        calls.run = sched_driver_run;
+        CHECK(ggml_backend_sched_get_n_copies(sched) == 1 || !ggml_backend_sched_set_driver(sched, &calls));
         ggml_backend_sched_free(sched);
         ggml_backend_free(cpu);
     }

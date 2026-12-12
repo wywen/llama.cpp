@@ -22,6 +22,7 @@
 
 // the caller's graph rewrite replaces the graph's leafs, and the placeholder is a buffer type of its own
 #include "../ggml/src/ggml-impl.h"
+#include "sched-driver.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-kv-cache.h"
@@ -265,8 +266,11 @@ static bool rewrite_caches(ggml_backend_sched_t, ggml_cgraph * gf, ggml_backend_
 }
 
 static bool install_rewrite_caches(ggml_backend_sched_t sched, llama_context *, void * ud) {
-    ggml_backend_sched_set_graph_rewrite_callback(sched, rewrite_caches, ud);
-    return true;
+    ggml_backend_sched_driver driver = {};
+    driver.rewrite   = rewrite_caches;
+    driver.run       = sched_driver_run;
+    driver.user_data = ud;
+    return ggml_backend_sched_set_driver(sched, &driver);
 }
 
 static llama_model_ptr load_model(const std::string & path, const std::vector<ggml_backend_dev_t> & devs, bool no_alloc) {

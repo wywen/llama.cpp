@@ -1274,25 +1274,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
 
-    // called once per graph compute, after split and alloc and before any split is computed
-    ggml_backend_sched_graph_compute_callback callback_graph;
-    void * callback_graph_user_data;
-
-    ggml_backend_sched_graph_submit_callback callback_graph_submit;
-    void * callback_graph_submit_user_data;
-
-    // computes each graph handed to a backend while computing splits, in place of ggml_backend_graph_compute_async
-    ggml_backend_sched_split_compute_callback callback_split_compute;
-    void * callback_split_compute_user_data;
-
-    ggml_backend_sched_graph_run_callback callback_graph_run;
-    void * callback_graph_run_user_data;
-
-    ggml_backend_sched_graph_prepare_callback callback_graph_prepare;
-    void * callback_graph_prepare_user_data;
-
-    ggml_backend_sched_graph_rewrite_callback callback_graph_rewrite;
-    void * callback_graph_rewrite_user_data;
+    // see ggml_backend_sched_set_driver
+    bool has_driver;
+    struct ggml_backend_sched_driver driver;
 
     bool op_offload;
 
@@ -1317,13 +1301,12 @@ struct ggml_backend_sched {
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
 
-    // caller allocation, see ggml_backend_sched_set_caller_alloc
+    // caller allocation: the driver places and allocates, see ggml_backend_sched_set_driver
     bool has_caller_alloc;
-    struct ggml_backend_sched_caller_alloc caller_alloc;
-    bool caller_allocating; // inside the alloc callback
-    struct ggml_cgraph * placing; // the graph of the place callback while inside it
-    bool splits_stated; // the place callback stated the splits, see ggml_backend_sched_set_splits
-    struct ggml_tensor ** hv_named_copies; // [hash_set.size][n_backends], NULL without a caller allocator
+    bool caller_allocating; // inside the driver's alloc
+    struct ggml_cgraph * placing; // the graph of the driver's place while inside it
+    bool splits_stated; // the driver's place stated the splits, see ggml_backend_sched_set_splits
+    struct ggml_tensor ** hv_named_copies; // [hash_set.size][n_backends], NULL without a driver that allocates
     // compute buffers by the first backend of their buffer type
     ggml_backend_buffer_t caller_buffers[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_CALLER_BUFFERS];
     int                   n_caller_buffers[GGML_SCHED_MAX_BACKENDS];
@@ -1634,7 +1617,7 @@ static void ggml_backend_sched_splits_grow(ggml_backend_sched_t sched, int n_spl
     }
 }
 
-// takes the splits the place callback stated (ggml_backend_sched_set_splits): gives each input its named copy and
+// takes the splits the driver's place stated (ggml_backend_sched_set_splits): gives each input its named copy and
 // points the nodes that read it at the copy
 static bool ggml_backend_sched_take_stated_splits(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     for (int i = 0; i < graph->n_leafs; i++) {
@@ -1734,10 +1717,10 @@ static bool ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
     sched->splits_stated = false;
     if (sched->has_caller_alloc) {
         sched->placing = graph;
-        const bool placed = sched->caller_alloc.place(sched, graph, sched->caller_alloc.user_data);
+        const bool placed = sched->driver.place(sched, graph, sched->driver.user_data);
         sched->placing = NULL;
         if (!placed) {
-            GGML_LOG_ERROR("%s: the caller allocator failed to place the graph\n", __func__);
+            GGML_LOG_ERROR("%s: the driver failed to place the graph\n", __func__);
             return false;
         }
     }
@@ -2409,25 +2392,25 @@ static bool ggml_backend_sched_caller_init_tensor(struct ggml_tensor * t) {
     if (t->view_src != NULL && t->view_src->data != NULL) {
         return ggml_backend_view_init(t) == GGML_STATUS_SUCCESS;
     }
-    GGML_LOG_ERROR("%s: the caller allocator left tensor %s without memory\n", __func__, t->name);
+    GGML_LOG_ERROR("%s: the driver left tensor %s without memory\n", __func__, t->name);
     return false;
 }
 
 static bool ggml_backend_sched_caller_alloc_graph(ggml_backend_sched_t sched, bool reserve) {
     struct ggml_cgraph * graph = &sched->graph;
-    if (reserve && sched->caller_alloc.measure != NULL) {
-        if (!sched->caller_alloc.measure(sched, graph, sched->caller_alloc.user_data)) {
-            GGML_LOG_ERROR("%s: the caller allocator failed to measure the graph\n", __func__);
+    if (reserve && sched->driver.measure != NULL) {
+        if (!sched->driver.measure(sched, graph, sched->driver.user_data)) {
+            GGML_LOG_ERROR("%s: the driver failed to measure the graph\n", __func__);
             return false;
         }
         return true;
     }
 
     sched->caller_allocating = true;
-    const bool ok = sched->caller_alloc.alloc(sched, graph, reserve, sched->caller_alloc.user_data);
+    const bool ok = sched->driver.alloc(sched, graph, reserve, sched->driver.user_data);
     sched->caller_allocating = false;
     if (!ok) {
-        GGML_LOG_ERROR("%s: the caller allocator failed to allocate the graph\n", __func__);
+        GGML_LOG_ERROR("%s: the driver failed to allocate the graph\n", __func__);
         return false;
     }
 
@@ -2659,42 +2642,69 @@ static void ggml_backend_sched_wait_prev_backend(ggml_backend_sched_t sched, int
     }
 }
 
-static enum ggml_status ggml_backend_sched_compute_graph(ggml_backend_sched_t sched, int split_id, int first, ggml_backend_t backend, struct ggml_cgraph * graph) {
-    if (sched->callback_split_compute) {
-        return sched->callback_split_compute(sched, split_id, first, backend, graph, sched->callback_split_compute_user_data);
-    }
-    return ggml_backend_graph_compute_async(backend, graph);
-}
-
 // true if the split loop copies `input`: its host weights last, see ggml_backend_sched_compute_splits
 static bool ggml_backend_sched_copies_input(ggml_backend_sched_t sched, const struct ggml_backend_sched_split_input * input, enum ggml_backend_sched_input_kind kind) {
     const bool host_weight = kind == GGML_BACKEND_SCHED_INPUT_HOST_WEIGHT;
     return ggml_backend_sched_is_host_weight(input->tensor) == host_weight && ggml_backend_sched_split_input_requires_copy(sched, input);
 }
 
-static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
-    GGML_ASSERT(sched);
+// computes a split: its graph whole or, with an eval callback, in views between the nodes the callback asks for,
+// each handed to `compute` (NULL: the split's backend computes it)
+static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sched, int split_id, ggml_backend_sched_compute_callback compute, void * user_data) {
+    struct ggml_backend_sched_split * split = &sched->splits[split_id];
+    ggml_backend_t split_backend = sched->backends[split->backend_id];
+    auto compute_graph = [&](int first, struct ggml_cgraph * graph) {
+        return compute != NULL ? compute(sched, split_id, first, split_backend, graph, user_data) : ggml_backend_graph_compute_async(split_backend, graph);
+    };
 
-    // unlike callback_eval this is not per node, so it does not disable op fusion
-    if (sched->callback_graph) {
-        sched->callback_graph(sched, sched->callback_graph_user_data);
-    }
+    if (!sched->callback_eval) {
+        enum ggml_status ec = compute_graph(0, &split->graph);
+        if (ec != GGML_STATUS_SUCCESS) {
+            return ec;
+        }
+    } else {
+        // similar to ggml_backend_compare_graph_backend
+        for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+            struct ggml_tensor * t = split->graph.nodes[j0];
 
-    if (sched->callback_graph_run && !sched->callback_eval && sched->n_copies == 1) {
-        enum ggml_status status = GGML_STATUS_SUCCESS;
-        if (sched->callback_graph_run(sched, &status, sched->callback_graph_run_user_data)) {
-            return status;
+            // check if the user needs data from this node
+            bool need = sched->callback_eval(t, true, sched->callback_eval_user_data);
+
+            int j1 = j0;
+
+            // determine the range [j0, j1] of nodes that can be computed together
+            while (!need && j1 < split->graph.n_nodes - 1) {
+                t = split->graph.nodes[++j1];
+                need = sched->callback_eval(t, true, sched->callback_eval_user_data);
+            }
+
+            struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+
+            enum ggml_status ec = compute_graph(j0, &gv);
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+            }
+
+            // TODO: pass backend to the callback, then the user can decide if they want to synchronize
+            ggml_backend_synchronize(split_backend);
+
+            if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                break;
+            }
+
+            j0 = j1;
         }
     }
 
-    bool split_submitted = false;
-    auto graph_submitted = [&](enum ggml_status status) {
-        ggml_backend_sched_graph_submitted(sched, status);
-    };
+    return GGML_STATUS_SUCCESS;
+}
 
-    auto compute_graph = [&](int split_id, int first, ggml_backend_t backend, struct ggml_cgraph * graph) {
-        return ggml_backend_sched_compute_graph(sched, split_id, first, backend, graph);
-    };
+static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+
+    if (sched->has_driver) {
+        return sched->driver.run(sched, sched->driver.user_data);
+    }
 
     struct ggml_backend_sched_split * splits = sched->splits;
 
@@ -2726,57 +2736,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        if (!sched->callback_eval) {
-            enum ggml_status ec = compute_graph(split_id, 0, split_backend, &split->graph);
-            if (ec != GGML_STATUS_SUCCESS) {
-                if (!split_submitted) {
-                    graph_submitted(ec);
-                }
-                return ec;
-            }
-            if (!split_submitted) {
-                split_submitted = true;
-                graph_submitted(GGML_STATUS_SUCCESS);
-            }
-        } else {
-            // similar to ggml_backend_compare_graph_backend
-            for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
-                struct ggml_tensor * t = split->graph.nodes[j0];
-
-                // check if the user needs data from this node
-                bool need = sched->callback_eval(t, true, sched->callback_eval_user_data);
-
-                int j1 = j0;
-
-                // determine the range [j0, j1] of nodes that can be computed together
-                while (!need && j1 < split->graph.n_nodes - 1) {
-                    t = split->graph.nodes[++j1];
-                    need = sched->callback_eval(t, true, sched->callback_eval_user_data);
-                }
-
-                struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
-
-                enum ggml_status ec = compute_graph(split_id, j0, split_backend, &gv);
-                if (ec != GGML_STATUS_SUCCESS) {
-                    if (!split_submitted) {
-                        graph_submitted(ec);
-                    }
-                    return ec;
-                }
-                if (!split_submitted) {
-                    split_submitted = true;
-                    graph_submitted(GGML_STATUS_SUCCESS);
-                }
-
-                // TODO: pass backend to the callback, then the user can decide if they want to synchronize
-                ggml_backend_synchronize(split_backend);
-
-                if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
-                    break;
-                }
-
-                j0 = j1;
-            }
+        enum ggml_status ec = ggml_backend_sched_compute_split(sched, split_id, NULL, NULL);
+        if (ec != GGML_STATUS_SUCCESS) {
+            return ec;
         }
 
         // record the event of this split
@@ -3008,10 +2970,10 @@ static bool ggml_backend_sched_normalize_graph(struct ggml_cgraph * graph) {
 bool ggml_backend_sched_rewrite_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, enum ggml_backend_sched_rewrite_purpose purpose) {
     GGML_ASSERT(sched);
 
-    if (sched->callback_graph_rewrite == NULL) {
+    if (!sched->has_driver || sched->driver.rewrite == NULL) {
         return true;
     }
-    if (!sched->callback_graph_rewrite(sched, graph, purpose, sched->callback_graph_rewrite_user_data)) {
+    if (!sched->driver.rewrite(sched, graph, purpose, sched->driver.user_data)) {
         return false;
     }
     return ggml_backend_sched_normalize_graph(graph);
@@ -3163,34 +3125,30 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     sched->callback_realloc_user_data = user_data;
 }
 
-void ggml_backend_sched_set_graph_compute_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_compute_callback callback, void * user_data) {
+ggml_backend_sched_eval_callback ggml_backend_sched_get_eval_callback(ggml_backend_sched_t sched, void ** user_data) {
     GGML_ASSERT(sched);
-    sched->callback_graph = callback;
-    sched->callback_graph_user_data = user_data;
+    if (user_data != NULL) {
+        *user_data = sched->callback_eval_user_data;
+    }
+    return sched->callback_eval;
 }
 
-void ggml_backend_sched_set_graph_prepare_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_prepare_callback callback, void * user_data) {
+bool ggml_backend_sched_set_driver(ggml_backend_sched_t sched, const struct ggml_backend_sched_driver * driver) {
     GGML_ASSERT(sched);
-    sched->callback_graph_prepare = callback;
-    sched->callback_graph_prepare_user_data = user_data;
-}
-
-void ggml_backend_sched_set_graph_rewrite_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_rewrite_callback callback, void * user_data) {
-    GGML_ASSERT(sched);
-    sched->callback_graph_rewrite = callback;
-    sched->callback_graph_rewrite_user_data = user_data;
-}
-
-bool ggml_backend_sched_set_caller_alloc(ggml_backend_sched_t sched, const struct ggml_backend_sched_caller_alloc * alloc) {
-    GGML_ASSERT(sched);
-    if (alloc != NULL && (sched->n_copies > 1 || alloc->place == NULL || alloc->alloc == NULL)) {
+    const bool allocates = driver != NULL && driver->alloc != NULL;
+    if (driver != NULL && (sched->n_copies > 1 || driver->run == NULL || (driver->place != NULL) != allocates || (driver->measure != NULL && !allocates))) {
         return false;
     }
     ggml_backend_sched_synchronize(sched);
     sched->is_reset = false;
-    sched->has_caller_alloc = alloc != NULL;
-    if (alloc != NULL) {
-        sched->caller_alloc = *alloc;
+    sched->has_driver = driver != NULL;
+    sched->has_caller_alloc = allocates;
+    if (driver != NULL) {
+        sched->driver = *driver;
+    } else {
+        memset(&sched->driver, 0, sizeof(sched->driver));
+    }
+    if (allocates) {
         if (sched->hv_named_copies == NULL) {
             sched->hv_named_copies = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sizeof(struct ggml_tensor *));
             GGML_ASSERT(sched->hv_named_copies != NULL);
@@ -3202,6 +3160,11 @@ bool ggml_backend_sched_set_caller_alloc(ggml_backend_sched_t sched, const struc
     memset(sched->n_caller_buffers, 0, sizeof(sched->n_caller_buffers));
     ggml_backend_sched_reset(sched);
     return true;
+}
+
+void * ggml_backend_sched_get_driver_user_data(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->has_driver ? sched->driver.user_data : NULL;
 }
 
 bool ggml_backend_sched_set_compute_buffers(ggml_backend_sched_t sched, ggml_backend_buffer_type_t buft, ggml_backend_buffer_t * buffers, int n_buffers) {
@@ -3246,7 +3209,7 @@ void ggml_backend_sched_set_tensor_copy(ggml_backend_sched_t sched, struct ggml_
 bool ggml_backend_sched_set_splits(ggml_backend_sched_t sched, const struct ggml_backend_sched_stated_split * splits, int n_splits) {
     GGML_ASSERT(sched);
     if (sched->placing == NULL) {
-        GGML_LOG_ERROR("%s: called outside the place callback\n", __func__);
+        GGML_LOG_ERROR("%s: called outside the driver's place\n", __func__);
         return false;
     }
     if (splits == NULL || n_splits < 1) {
@@ -3300,7 +3263,7 @@ bool ggml_backend_sched_alloc_tensor(ggml_backend_sched_t sched, struct ggml_ten
     GGML_ASSERT(sched);
     GGML_ASSERT(tensor);
     if (!sched->caller_allocating) {
-        GGML_LOG_ERROR("%s: %s: called outside the alloc callback\n", __func__, tensor->name);
+        GGML_LOG_ERROR("%s: %s: called outside the driver's alloc\n", __func__, tensor->name);
         return false;
     }
     if (tensor->data != NULL || tensor->buffer != NULL || tensor->view_src != NULL) {
@@ -3335,28 +3298,10 @@ bool ggml_backend_sched_alloc_tensor(ggml_backend_sched_t sched, struct ggml_ten
 
 bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
-    if (sched->callback_graph_prepare == NULL) {
+    if (!sched->has_driver || sched->driver.prepare == NULL) {
         return true;
     }
-    return sched->callback_graph_prepare(sched, graph, sched->callback_graph_prepare_user_data);
-}
-
-void ggml_backend_sched_set_graph_submit_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_submit_callback callback, void * user_data) {
-    GGML_ASSERT(sched);
-    sched->callback_graph_submit = callback;
-    sched->callback_graph_submit_user_data = user_data;
-}
-
-void ggml_backend_sched_set_split_compute_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_compute_callback callback, void * user_data) {
-    GGML_ASSERT(sched);
-    sched->callback_split_compute = callback;
-    sched->callback_split_compute_user_data = user_data;
-}
-
-void ggml_backend_sched_set_graph_run_callback(ggml_backend_sched_t sched, ggml_backend_sched_graph_run_callback callback, void * user_data) {
-    GGML_ASSERT(sched);
-    sched->callback_graph_run = callback;
-    sched->callback_graph_run_user_data = user_data;
+    return sched->driver.prepare(sched, graph, sched->driver.user_data);
 }
 
 ggml_backend_t ggml_backend_sched_get_split_backend(ggml_backend_sched_t sched, int split_id) {
@@ -3406,18 +3351,23 @@ void ggml_backend_sched_split_prefetch(ggml_backend_sched_t sched, int split_id)
     ggml_backend_sched_prefetch_inputs(sched, split_id);
 }
 
-enum ggml_status ggml_backend_sched_split_compute(ggml_backend_sched_t sched, int split_id) {
+enum ggml_status ggml_backend_sched_split_compute(ggml_backend_sched_t sched, int split_id, ggml_backend_sched_compute_callback compute, void * user_data) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(split_id >= 0 && split_id < sched->n_splits);
+    return ggml_backend_sched_compute_split(sched, split_id, compute, user_data);
+}
+
+bool ggml_backend_sched_split_copy_inputs(ggml_backend_sched_t sched, int split_id, enum ggml_backend_sched_input_kind kind) {
     GGML_ASSERT(sched);
     GGML_ASSERT(split_id >= 0 && split_id < sched->n_splits);
     struct ggml_backend_sched_split * split = &sched->splits[split_id];
-    return ggml_backend_sched_compute_graph(sched, split_id, 0, sched->backends[split->backend_id], &split->graph);
-}
-
-void ggml_backend_sched_graph_submitted(ggml_backend_sched_t sched, enum ggml_status status) {
-    GGML_ASSERT(sched);
-    if (sched->callback_graph_submit) {
-        sched->callback_graph_submit(sched, status, sched->callback_graph_submit_user_data);
+    bool host_read_pending = false;
+    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+        if (ggml_backend_sched_copies_input(sched, &split->inputs[input_id], kind)) {
+            host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+        }
     }
+    return host_read_pending;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

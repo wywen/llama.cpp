@@ -320,7 +320,7 @@ public:
     // outputs in a later one (an out_ids of no rows, the backend samplers reading the padding row)
     // `split_only` splits and places the graph without reserving it, to inspect its placement
     // a no_alloc context allocates nothing: it sizes the compute buffers into `sizes`, if given, or hands the graph to the
-    // caller allocator's measure (see llama_context_params.cb_sched_new); `sizes` is for a no_alloc context only
+    // driver's measure (see llama_context_params.cb_sched_new); `sizes` is for a no_alloc context only
     // embd: the ubatch carries embedding rows of the model's input width (n_embd_inp_enc) instead of tokens
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,

@@ -1,5 +1,5 @@
-// the scheduler's split-compute callback: a caller computes each graph the scheduler would hand a backend, in place of
-// ggml_backend_graph_compute_async, told the split and the position of the graph in it
+// a scheduler driver's run: the driver computes each graph of the split loop on its backend, knowing the split and the
+// position of the graph in it
 //
 // The graph is a chain of layers, h_{k+1} = h_k * 2 + x. With a GPU, layer k is pinned to the GPU or the CPU in turn,
 // so the scheduler cuts the graph into several splits; without one it runs as one CPU split (the scheduler moves a node
@@ -11,6 +11,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "sched-driver.h"
 
 #include <cstdio>
 #include <cstring>
@@ -25,7 +26,7 @@ static int n_failed = 0;
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); n_failed++; } } while (0)
 
-// one call of the split-compute callback
+// one graph the driver's run computes
 struct split_call {
     int                      split_id;
     int                      first;
@@ -54,12 +55,8 @@ static ggml_status record_split(ggml_backend_sched_t sched, int split_id, int fi
     return ggml_backend_graph_compute_async(backend, graph);
 }
 
-struct submit_recorder {
-    std::vector<ggml_status> statuses;
-};
-
-static void record_submit(ggml_backend_sched_t /*sched*/, ggml_status status, void * user_data) {
-    static_cast<submit_recorder *>(user_data)->statuses.push_back(status);
+static ggml_status recording_run(ggml_backend_sched_t sched, void * user_data) {
+    return sched_driver_run_splits(sched, record_split, user_data);
 }
 
 static constexpr char ASKED[] = "scaled-1";
@@ -178,7 +175,7 @@ int main(void) {
         return run{ status, c, n };
     };
 
-    // with no callback the backends compute the splits
+    // with no driver the scheduler's loop computes the splits
     int n_splits = 0;
     {
         std::vector<float> out;
@@ -193,10 +190,13 @@ int main(void) {
     }
 
     split_recorder rec;
-    ggml_backend_sched_set_split_compute_callback(sched, record_split, &rec);
+    ggml_backend_sched_driver driver = {};
+    driver.run       = recording_run;
+    driver.user_data = &rec;
+    CHECK(ggml_backend_sched_set_driver(sched, &driver));
 
-    // the callback sees every split once, in order, as a whole, on its backend, and the splits cover the graph's
-    // nodes once, in order; delegating computes as without it
+    // the run sees every split once, in order, as a whole, on its backend, and the splits cover the graph's
+    // nodes once, in order; it computes as the scheduler's loop does
     std::vector<split_call> splits;
     {
         std::vector<float> out;
@@ -219,7 +219,7 @@ int main(void) {
         ggml_free(r.c.ctx);
     }
 
-    // with an eval callback the callback sees each view, with the index of its first node in the split: the split
+    // with an eval callback the run computes each view, with the index of its first node in the split: the split
     // holding the node asked for is viewed up to and including it, then from the next node on
     {
         rec.calls.clear();
@@ -255,31 +255,26 @@ int main(void) {
         ggml_free(r.c.ctx);
     }
 
-    // a failing status stops the compute: no later split is computed and, on the first split, the submit callback
-    // sees the failure; after the first split it has already seen the submission succeed
-    submit_recorder submits;
-    ggml_backend_sched_set_graph_submit_callback(sched, record_submit, &submits);
+    // a failing status is the compute's status, and no later split is computed
     for (int fail_at = 0; fail_at < 2 && fail_at < n_splits; fail_at++) {
         rec.calls.clear();
-        submits.statuses.clear();
         rec.fail_at = fail_at;
         std::vector<float> out;
         run r = compute(out);
         CHECK(r.status == GGML_STATUS_FAILED);
         CHECK((int) rec.calls.size() == fail_at + 1);
-        CHECK(submits.statuses.size() == 1);
-        if (!submits.statuses.empty()) {
-            CHECK(submits.statuses[0] == (fail_at == 0 ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS));
-        }
         ggml_free(r.c.ctx);
     }
     rec.fail_at = -1;
-    ggml_backend_sched_set_graph_submit_callback(sched, nullptr, nullptr);
 
-    // clearing the callback hands the splits back to the backends
+    // a driver without a run is refused, and clearing the driver hands the splits back to the scheduler's loop
     {
         rec.calls.clear();
-        ggml_backend_sched_set_split_compute_callback(sched, nullptr, nullptr);
+        ggml_backend_sched_driver no_run = {};
+        CHECK(!ggml_backend_sched_set_driver(sched, &no_run));
+        CHECK(ggml_backend_sched_get_driver_user_data(sched) == &rec);
+        CHECK(ggml_backend_sched_set_driver(sched, nullptr));
+        CHECK(ggml_backend_sched_get_driver_user_data(sched) == nullptr);
         std::vector<float> out;
         run r = compute(out);
         CHECK(r.status == GGML_STATUS_SUCCESS);

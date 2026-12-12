@@ -9,6 +9,7 @@
 #include "llama-cpp.h"
 
 #include "ggml-backend.h"
+#include "sched-driver.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -31,8 +32,11 @@ bool count_rewrite(ggml_backend_sched_t /*sched*/, ggml_cgraph * /*gf*/, ggml_ba
 }
 
 bool install_count_rewrite(ggml_backend_sched_t sched, llama_context * /*ctx*/, void * user_data) {
-    ggml_backend_sched_set_graph_rewrite_callback(sched, count_rewrite, user_data);
-    return true;
+    ggml_backend_sched_driver driver = {};
+    driver.rewrite   = count_rewrite;
+    driver.run       = sched_driver_run;
+    driver.user_data = user_data;
+    return ggml_backend_sched_set_driver(sched, &driver);
 }
 
 struct step {
