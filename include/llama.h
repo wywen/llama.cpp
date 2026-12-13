@@ -489,6 +489,10 @@ extern "C" {
         bool (*cb_sched_new)(ggml_backend_sched_t sched, struct llama_context * ctx, void * user_data);
         void * cb_sched_new_user_data;
 
+        // true if the driver that cb_sched_new installs can stop a graph between two of its nodes, as an eval callback
+        // (cb_eval) can: llama then builds each graph as it does with an eval callback set
+        bool sched_cuts_graphs;
+
         // returns the compute buffer type to use for a backend in place of buft (return buft to keep it)
         // called once per backend when the context creates its scheduler
         ggml_backend_buffer_type_t (*cb_compute_buft)(ggml_backend_t backend, ggml_backend_buffer_type_t buft, void * user_data);

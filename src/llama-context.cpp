@@ -506,6 +506,7 @@ llama_context::llama_context(
     cparams.cb_eval_user_data    = params.cb_eval_user_data;
     cparams.cb_sched_new               = params.cb_sched_new;
     cparams.cb_sched_new_user_data     = params.cb_sched_new_user_data;
+    cparams.sched_cuts_graphs          = params.sched_cuts_graphs;
     cparams.cb_compute_buft            = params.cb_compute_buft;
     cparams.cb_compute_buft_user_data  = params.cb_compute_buft_user_data;
     cparams.n_graph_nodes_extra        = params.n_graph_nodes_extra;
@@ -4811,6 +4812,7 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.cb_sched_new                =*/ nullptr,
         /*.cb_sched_new_user_data      =*/ nullptr,
+        /*.sched_cuts_graphs           =*/ false,
         /*.cb_compute_buft             =*/ nullptr,
         /*.cb_compute_buft_user_data   =*/ nullptr,
         /*.n_graph_nodes_extra         =*/ 0,

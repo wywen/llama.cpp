@@ -94,6 +94,7 @@ struct llama_cparams : llama_memory_cparams {
 
     bool (*cb_sched_new)(ggml_backend_sched_t sched, llama_context * ctx, void * user_data);
     void * cb_sched_new_user_data;
+    bool sched_cuts_graphs;
     ggml_backend_buffer_type_t (*cb_compute_buft)(ggml_backend_t backend, ggml_backend_buffer_type_t buft, void * user_data);
     void * cb_compute_buft_user_data;
     uint32_t n_graph_nodes_extra;

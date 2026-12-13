@@ -1716,11 +1716,11 @@ struct llama_moe_cache::impl {
 
     // true if the graph g looks up the experts of the layers of group ig within the graph
     // by the size of the ubatch, which all the layers of a graph share (the last layer can have fewer tokens)
-    // not with an eval callback: it can stop the graph between the lookup and the copies
+    // not with an eval callback or a driver that cuts graphs: either can stop the graph between the lookup and the copies
     bool lookup_in_graph(const llm_graph_context & g, int32_t ig) const {
         const group & grp = groups[ig];
         const int64_t n_tokens = g.ubatch.n_tokens;
-        return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
+        return grp.dev.ok && g.cparams.cb_eval == nullptr && !g.cparams.sched_cuts_graphs && n_tokens >= 1 && n_tokens <= max_in_graph &&
             std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots;
     }
 
