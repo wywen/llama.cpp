@@ -15,6 +15,10 @@ extern "C" {
 // caller (one reference); ptr and size must be page aligned. NULL on failure
 void * test_metal_nocopy_buffer_new(ggml_backend_dev_t dev, void * ptr, size_t size);
 
+// a private-storage id<MTLBuffer> of the Metal device `dev` of `size` bytes, which has no contents, as void *, owned by
+// the caller (one reference). NULL on failure
+void * test_metal_private_buffer_new(ggml_backend_dev_t dev, size_t size);
+
 // drops the caller's reference
 void test_metal_buffer_release(void * metal);
 

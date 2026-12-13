@@ -2228,7 +2228,8 @@ struct ggml_metal_buffer_wrapper {
 
 // a range of a buffer whose Metal buffers the caller supplies (see ggml_backend_metal_buffer_from_ranges): its host
 // bytes and the caller's id<MTLBuffer> over a prefix of them or NULL, never retained here; the offset of the range in
-// the Metal buffer and the prefix it holds are read from the Metal buffer itself, so that one atomic load gives both
+// the Metal buffer and the prefix it holds are read from the Metal buffer itself, so that one atomic load gives both:
+// from its contents, or, for a buffer with no contents (private storage), from the range's first byte
 struct ggml_metal_buffer_range {
     void   * data;
     size_t   size;
@@ -2518,20 +2519,27 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     return res;
 }
 
-// the bytes of range i that `metal` (an id<MTLBuffer>) holds from the range's first byte: 0 when its contents do not
-// start at or before the range or end before the range's first byte; never more than the range
-static size_t ggml_metal_buffer_range_held(const struct ggml_metal_buffer_range * range, id<MTLBuffer> mtl) {
+// where `metal` (an id<MTLBuffer>) starts in the host's address space: its contents, or the range's first byte for a
+// buffer with no contents (private storage), which backs the range from its first byte
+static uintptr_t ggml_metal_buffer_range_base(const struct ggml_metal_buffer_range * range, id<MTLBuffer> mtl) {
     const uintptr_t contents = (uintptr_t) mtl.contents;
+    return contents != 0 ? contents : (uintptr_t) range->data;
+}
+
+// the bytes of range i that `metal` (an id<MTLBuffer>) holds from the range's first byte: 0 when it does not start at
+// or before the range or ends before the range's first byte; never more than the range
+static size_t ggml_metal_buffer_range_held(const struct ggml_metal_buffer_range * range, id<MTLBuffer> mtl) {
+    const uintptr_t contents = ggml_metal_buffer_range_base(range, mtl);
     const uintptr_t beg      = (uintptr_t) range->data;
-    if (contents == 0 || beg < contents || beg - contents >= mtl.length) {
+    if (beg < contents || beg - contents >= mtl.length) {
         return 0;
     }
     const size_t held = mtl.length - (beg - contents);
     return held < range->size ? held : range->size;
 }
 
-// whether `metal` (an id<MTLBuffer> or NULL) may back range i of buf: NULL, or a buffer of buf's device whose contents
-// hold a non-empty prefix of the range; false with a log line otherwise
+// whether `metal` (an id<MTLBuffer> or NULL) may back range i of buf: NULL, or a buffer of buf's device that holds a
+// non-empty prefix of the range; false with a log line otherwise
 static bool ggml_metal_buffer_range_accepts(ggml_metal_buffer_t buf, int i, void * metal, const char * caller) {
     if (metal == NULL) {
         return true;
@@ -3091,7 +3099,7 @@ static struct ggml_metal_buffer_id ggml_metal_buffer_get_range_id(ggml_metal_buf
                 __func__, t->name, need, lo, held);
     }
 
-    return (struct ggml_metal_buffer_id) { metal, (size_t) (beg - (uintptr_t) mtl.contents) };
+    return (struct ggml_metal_buffer_id) { metal, (size_t) (beg - ggml_metal_buffer_range_base(range, mtl)) };
 }
 
 struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t) {
