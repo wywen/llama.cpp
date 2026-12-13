@@ -96,7 +96,9 @@ GGML_BACKEND_API ggml_backend_metal_reorder_barrier_t ggml_backend_metal_get_reo
 // Ownership: the backend makes no Metal buffer and no residency set for such a buffer, and never retains, releases or
 // requests residency for the caller's objects. A range's Metal buffer is an id<MTLBuffer> of the device, passed as
 // void *, whose contents start at or before the range and hold a non-empty prefix of it, or the whole range, e.g. a
-// no-copy buffer over the range's first pages. The backend reads it when it encodes or blits work that uses a tensor in
+// no-copy buffer over the range's first pages; or a buffer with no contents (private storage, e.g. a placement sparse
+// buffer whose pages the caller maps), which backs the range from its first byte for its length: a tensor's offset in
+// it is the tensor's offset in the range, and the caller keeps the host bytes and the device's pages in step. The backend reads it when it encodes or blits work that uses a tensor in
 // the range, from the call that installs it until the call that replaces it. The caller keeps it alive over that span,
 // and after it until every command buffer that binds it has completed: the backend encodes with unretained references.
 // Freeing the backend buffer releases nothing of the caller's.

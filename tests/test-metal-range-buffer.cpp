@@ -443,6 +443,48 @@ static void test_prefix(fixture & f) {
             "a kernel writing the range's last bytes computes once the range is held whole");
 }
 
+// range 1 gets a private Metal buffer, which has no contents: it backs the range from its first byte, so a tensor in
+// the range resolves to it at the tensor's offset in the range. A kernel writes the range through it and the next reads
+// that back into range 2, whose host bytes show what the GPU wrote; the range's host bytes are not the device's
+static void test_private(fixture & f) {
+    const char * sc = "private";
+
+    void * priv = test_metal_private_buffer_new(f.dev, f.sub);
+    const bool accepted = priv != nullptr && ggml_backend_metal_buffer_set_range(f.buf, 1, priv);
+    check(accepted, sc, "a private Metal buffer with no contents is accepted for range 1");
+    if (!accepted) {
+        if (priv != nullptr) {
+            test_metal_buffer_release(priv);
+        }
+        return;
+    }
+    test_metal_buffer_release(f.metal[1]);
+    f.metal[1] = priv;
+
+    const ggml_metal_buffer_id in_id  = id_of(f.in[1]);
+    const ggml_metal_buffer_id out_id = id_of(f.out[0]);
+    check(in_id.metal == priv && in_id.offs == kInOffs, sc, "a view in the range resolves to it at its offset in the range");
+    check(out_id.metal == priv && out_id.offs == (size_t) ((const uint8_t *) f.out[0]->data - f.range_base(1)), sc,
+            "a result at the range's end resolves to it at its offset in the range");
+
+    // out[0] = 2*in[0] lands in range 1 on the device only; back = 1*out[0] lands in range 2, where the host reads it
+    ggml_tensor * back = ggml_scale(f.ctx, f.out[0], 1.0f);
+    ggml_set_name(back, "back");
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(f.buf);
+    check(ggml_backend_tensor_alloc(f.buf, back, base + 2*f.sub + 2*f.page) == GGML_STATUS_SUCCESS, sc,
+            "a tensor in range 2 is allocated for the read back");
+    ggml_cgraph * gf = ggml_new_graph(f.ctx);
+    ggml_build_forward_expand(gf, back);
+
+    const std::vector<float> src = ramp(300.0f);
+    ggml_backend_tensor_set(f.in[0], src.data(), 0, kBytes);
+    ggml_backend_tensor_memset(back, 0xff, 0, kBytes);
+    check(ggml_backend_graph_compute(f.backend, gf) == GGML_STATUS_SUCCESS, sc, "the graph computes");
+    check(holds(back, src, 2.0f), sc, "a kernel reads what the one before wrote through the private buffer");
+
+    check(f.rewrap(1), sc, "a no-copy buffer replaces the private one");
+}
+
 //
 // child processes that must abort
 //
@@ -604,6 +646,8 @@ int main(int argc, char ** argv) {
     test_caller_buft(f);
     test_prefix(f);
     test_resolve(f, "resolve-after-prefix");
+    test_private(f);
+    test_resolve(f, "resolve-after-private");
     test_encode_across();
     test_encode_missing();
     test_encode_past_prefix();
