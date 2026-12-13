@@ -16,6 +16,14 @@ void * test_metal_nocopy_buffer_new(ggml_backend_dev_t dev, void * ptr, size_t s
     return [device newBufferWithBytesNoCopy:ptr length:size options:MTLResourceStorageModeShared deallocator:nil];
 }
 
+void * test_metal_private_buffer_new(ggml_backend_dev_t dev, size_t size) {
+    id<MTLDevice> device = (id<MTLDevice>) ggml_backend_metal_device_get_mtl_device(dev);
+    if (device == nil) {
+        return NULL;
+    }
+    return [device newBufferWithLength:size options:MTLResourceStorageModePrivate];
+}
+
 void test_metal_buffer_release(void * metal) {
     [(id<MTLBuffer>) metal release];
 }
