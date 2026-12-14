@@ -1326,6 +1326,27 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     return res;
 }
 
+const ggml_metal_fusion * ggml_metal_fusion_stated(
+        const ggml_cgraph * gf,
+        const int * node_idxs,
+        int n_idxs,
+        int idx,
+        ggml_metal_fusion_id id,
+        int n,
+        ggml_metal_fusion_mode mode) {
+    for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
+        if (fusion.id != id || (int) fusion.ops.size() != n) {
+            continue;
+        }
+
+        if (ggml_metal_fusion_matches(fusion, gf, node_idxs, n_idxs, idx, mode)) {
+            return &fusion;
+        }
+    }
+
+    return nullptr;
+}
+
 int ggml_metal_fusion_candidates(
         const ggml_cgraph * gf,
         const int * node_idxs,
@@ -1372,8 +1393,17 @@ bool ggml_metal_fusion_concurrent(
         return true;
     }
 
+    return ggml_metal_fusion_concurrent_n(mrs, gf, node_idxs, idx, n_fuse);
+}
+
+bool ggml_metal_fusion_concurrent_n(
+        ggml_mem_ranges_t mrs,
+        const ggml_cgraph * gf,
+        const int * node_idxs,
+        int idx,
+        int n_fuse) {
     // the fused kernel reads the sources of every node in the group and can write any of their dsts
-    for (int i = 1; i < n_fuse; ++i) {
+    for (int i = 0; i < n_fuse; ++i) {
         if (!ggml_mem_ranges_check(mrs, gf->nodes[node_idxs[idx + i]])) {
             return false;
         }

@@ -25,6 +25,14 @@ void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
+// take each kernel's fusion from `kernels`, which tile the context's node range, in place of the longest match;
+// before the first encode
+struct ggml_backend_metal_kernel;
+void ggml_metal_op_state_kernels(ggml_metal_op_t ctx, const struct ggml_backend_metal_kernel * kernels, int n_kernels);
+
+// how many kernels stated as a fusion the context encoded without it
+int ggml_metal_op_n_refused(ggml_metal_op_t ctx);
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 //

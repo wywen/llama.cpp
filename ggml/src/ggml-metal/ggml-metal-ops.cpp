@@ -100,7 +100,43 @@ struct ggml_metal_op {
             return chosen ? dry_fusion : nullptr;
         }
 
+        if (states_kernels) {
+            const ggml_metal_fusion * stated = stated_id[i0] == GGML_METAL_FUSION_NONE ? nullptr
+                : ggml_metal_fusion_stated(gf, idxs.data(), (int) idxs.size(), i0, stated_id[i0], stated_n[i0], mode);
+            *n_out = stated ? stated_n[i0] : 1;
+            return stated;
+        }
+
         return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
+    }
+
+    // take the fusion of every kernel from `kernels`, which tile the context's range, in place of the longest match:
+    // a kernel's fusion is asked for at its first non-empty node, over its non-empty nodes, and nowhere else
+    void state_kernels(const ggml_backend_metal_kernel * kernels, int n_kernels) {
+        states_kernels = true;
+        stated_id.assign(idxs.size(), GGML_METAL_FUSION_NONE);
+        stated_n.assign(idxs.size(), 1);
+
+        size_t at = 0;
+        for (int k = 0; k < n_kernels; k++) {
+            while (at < idxs.size() && idxs[at] < kernels[k].i0) {
+                at++;
+            }
+            size_t end = at;
+            while (end < idxs.size() && idxs[end] < kernels[k].i1) {
+                end++;
+            }
+            if (end - at > 1) {
+                stated_id[at] = kernels[k].fusion;
+                stated_n[at]  = (int) (end - at);
+            }
+            at = end;
+        }
+    }
+
+    // whether the node at i starts a kernel stated as a fusion, which the encode of i was to fuse
+    int stated_fused(int i) const {
+        return states_kernels && stated_id[i] != GGML_METAL_FUSION_NONE ? stated_n[i] : 0;
     }
 
     // every fusion that may start at i0 for some placement of the tensors in memory (see ggml_metal_fusion_candidates)
@@ -112,6 +148,12 @@ struct ggml_metal_op {
 
     // whether the node at i, with the nodes fused into its kernel, can run concurrently with the pending nodes
     bool concurrent(int i) const {
+        if (states_kernels && use_fusion()) {
+            int n_fuse = 1;
+            can_fuse(i, GGML_METAL_FUSION_FULL, &n_fuse);
+            return ggml_metal_fusion_concurrent_n(mem_ranges, gf, idxs.data(), i, n_fuse);
+        }
+
         return ggml_metal_fusion_concurrent(mem_ranges, gf, idxs.data(), (int) idxs.size(), i, use_fusion());
     }
 
@@ -150,6 +192,14 @@ struct ggml_metal_op {
     int                       dry_idx    = -1;
     const ggml_metal_fusion * dry_fusion = nullptr;
     int                       dry_n_fuse = 1;
+
+    // when the caller states the kernels: at each non-empty node that starts a kernel stated as a fusion, the fusion
+    // and how many non-empty nodes it spans (GGML_METAL_FUSION_NONE and 1 at every other node), and how many of those
+    // kernels were encoded without their fusion
+    bool                              states_kernels = false;
+    std::vector<ggml_metal_fusion_id> stated_id;
+    std::vector<int>                  stated_n;
+    int                               n_refused = 0;
 
 private:
     ggml_cgraph * gf;
@@ -191,6 +241,14 @@ void ggml_metal_op_free(ggml_metal_op_t ctx) {
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
     return ctx->n_nodes();
+}
+
+void ggml_metal_op_state_kernels(ggml_metal_op_t ctx, const struct ggml_backend_metal_kernel * kernels, int n_kernels) {
+    ctx->state_kernels(kernels, n_kernels);
+}
+
+int ggml_metal_op_n_refused(ggml_metal_op_t ctx) {
+    return ctx->n_refused;
 }
 
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
@@ -616,6 +674,9 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
     }
 
     int res = ggml_metal_op_encode_impl(ctx, idx);
+    if (ctx->stated_fused(idx) > 0 && res != ctx->stated_fused(idx)) {
+        ctx->n_refused++;
+    }
     if (idx + res > ctx->n_nodes()) {
         GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
                 "https://github.com/ggml-org/llama.cpp/pull/14849");
