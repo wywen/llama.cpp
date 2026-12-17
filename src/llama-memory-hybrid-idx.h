@@ -16,6 +16,12 @@
 
 class llama_memory_hybrid_idx;
 
+// where a k-pool indexer keeps its pooled keys
+enum class llama_kpool_storage {
+    interleaved, // in the indexer cache, beside the per-token part of the pool's last cell; read by a gather
+    packed,      // in a tensor of their own, a row per pool in sequence order; read as it stands
+};
+
 // saved cell metadata of a hybrid memory with an indexer cache: the hybrid's two caches, the indexer's cells, and what
 // the indexer keeps beside them to place pooled keys; only llama_memory_hybrid_idx reads the parts past the base
 struct llama_memory_hybrid_idx_cells : llama_memory_hybrid_cells {
@@ -105,6 +111,13 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // Packed for a context of one sequence whose pools are kpool consecutive cells in sequence order: a pool's row is
+    // then its place in the sequence, and an edit re-pools every pool whose place or members it moves.
+    llama_kpool_storage get_kpool_storage() const { return kpool_storage; }
+
+    // The pooled keys of layer il, [indexer_head_size, rows], nullptr unless packed.
+    ggml_tensor * get_kpool_keys(int32_t il) const;
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
@@ -142,7 +155,17 @@ private:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
 
+    // decides the row size of mem_idx, so it is declared first
+    const llama_kpool_storage kpool_storage;
+
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    // the packed pooled keys by layer, empty when interleaved
+    // not part of a saved state: a restore stales the sequence, which re-pools them from the raw keys
+    std::map<int32_t, ggml_tensor *> kpool_keys;
+    llama_memory_bufs kpool_bufs;
+
+    void kpool_keys_init(const llama_model & model, ggml_type type, bool offload);
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -162,13 +185,19 @@ public:
     public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
-        ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // the pooled keys of every pool: gathered from the cells idxs, or the packed rows themselves, idxs then unused
+        ggml_tensor * read_pooled(ggml_tensor * idxs) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
         // rows [row0, row0 + n_rows) of the cache storage k, which holds kv_size rows per stream
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd, int64_t row0, int64_t n_rows);
+
+        // the same rows of k, all per-token part, and the first n_pool rows of the packed pooled keys
+        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t row0, int64_t n_rows, ggml_tensor * keys, int64_t n_pool);
+
+        llama_kpool_storage storage;
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -218,7 +247,10 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    llama_kpool_storage get_kpool_storage() const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    // pool_cells (I32 [n_pool]): the cell holding each pool's key, null when the pooled keys are packed
+    // new_pool_rep (I64 [n_new]): the row to write each new pooled key into, a cell, or a pool when packed
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

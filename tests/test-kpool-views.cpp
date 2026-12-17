@@ -4,6 +4,9 @@
 //   - with a stream per sequence, a ubatch of one sequence spans the n_kv cells of its stream
 //   - a sequence copied into another stream re-pools its keys when it is next decoded, not in a ubatch of another
 //     stream, and computes the logits bitwise of a context that decodes it right after the copy
+//   - a context of one sequence packs the pooled keys in a tensor of their own, which it reads without a gather, and
+//     computes the logits bitwise of a context of two sequences, which keeps them beside the rows: through single tokens,
+//     a rollback, a saved and restored state, and up to a full cache
 //
 // the model is written by test-llama-archs (-o <dir>)
 
@@ -39,6 +42,8 @@ struct span_watch {
     int64_t n_cells = 0;            // rows of the indexer cache storage, all streams
     std::vector<int64_t> get_rows;  // rows that each gather spans
     std::vector<int64_t> set_rows;  // rows that each store or scatter spans
+    size_t n_packed_get = 0;        // gathers from the packed pooled keys
+    size_t n_packed_set = 0;        // scatters into them
 };
 
 static bool watch_spans(ggml_tensor * t, bool ask, void * ud) {
@@ -48,18 +53,30 @@ static bool watch_spans(ggml_tensor * t, bool ask, void * ud) {
     // a gather reads its source; a scatter returns a view of the tensor that it writes
     const ggml_tensor * view = t->op == GGML_OP_GET_ROWS ? t->src[0] : t;
     const ggml_tensor * base = view->view_src ? view->view_src : view;
+    auto * w = (span_watch *) ud;
+    if (strncmp(ggml_get_name(base), "cache_idx_pool_l", 16) == 0) {
+        (t->op == GGML_OP_GET_ROWS ? w->n_packed_get : w->n_packed_set)++;
+        return false;
+    }
     if (strncmp(ggml_get_name(base), "cache_idx_k_l", 13) != 0) {
         return false;
     }
-    auto * w = (span_watch *) ud;
     w->n_cells = base->ne[1]*base->ne[2];
     const int64_t rows = (int64_t) ((ggml_nbytes(view) + base->nb[1] - 1)/base->nb[1]);
     (t->op == GGML_OP_GET_ROWS ? w->get_rows : w->set_rows).push_back(rows);
     return false;
 }
 
-static llama_model_ptr load_model(const std::string & path, std::vector<ggml_backend_dev_t> devs) {
+// top_k: the cells that the indexer picks for a token, 0 for the model's own, which picks all of them
+static llama_model_ptr load_model(const std::string & path, std::vector<ggml_backend_dev_t> devs, int64_t top_k = 0) {
     llama_model_params mparams = llama_model_default_params();
+    llama_model_kv_override overrides[2] = {};
+    if (top_k > 0) {
+        overrides[0].tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+        overrides[0].val_i64 = top_k;
+        snprintf(overrides[0].key, sizeof(overrides[0].key), "qwen4exp.attention.indexer.top_k");
+        mparams.kv_overrides = overrides;
+    }
     if (devs.empty()) {
         mparams.n_gpu_layers = 0;
     } else {
@@ -74,13 +91,14 @@ static llama_model_ptr load_model(const std::string & path, std::vector<ggml_bac
     return model;
 }
 
-static llama_context_ptr new_context(llama_model * model, uint32_t n_seq_max, bool unified, span_watch * watch) {
+static llama_context_ptr new_context(llama_model * model, uint32_t n_seq_max, bool unified, span_watch * watch, uint32_t n_rs_seq = 0) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = N_CTX;
     cparams.n_batch         = 64;
     cparams.n_ubatch        = 64;
     cparams.n_seq_max       = n_seq_max;
     cparams.kv_unified      = unified;
+    cparams.n_rs_seq        = n_rs_seq;
     cparams.n_threads       = 4;
     cparams.n_threads_batch = 4;
     if (watch) {
@@ -156,6 +174,85 @@ static void check_spans(const span_watch & w, const std::string & label, checker
         " cells, the stores the whole cache");
 }
 
+// the logits of every token of one sequence that grows, rolls back, is saved and restored, then fills the cache
+static std::vector<float> run_sequence(llama_context * lctx, checker & check, const std::string & label) {
+    const llama_model * model = llama_get_model(lctx);
+    llama_memory_t      mem   = llama_get_memory(lctx);
+
+    std::vector<float> res;
+    llama_pos pos  = 0;
+    uint32_t  seed = 1000;
+    const auto add = [&](size_t n) {
+        const std::vector<float> cur = decode(lctx, make_tokens(model, n, seed++), pos, 0);
+        res.insert(res.end(), cur.begin(), cur.end());
+        pos += (llama_pos) n;
+    };
+    const auto add_singles = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            add(1);
+        }
+    };
+
+    add(42);
+    add_singles(9);
+
+    // drops tokens of two pools, one complete, and refills them with others
+    add(5);
+    pos -= 4;
+    check(llama_memory_seq_rm(mem, 0, pos, -1), label + ": rolls back");
+    add_singles(9);
+
+    std::vector<uint8_t> state(llama_state_seq_get_size(lctx, 0));
+    const size_t n_saved = llama_state_seq_get_data(lctx, state.data(), state.size(), 0);
+    llama_memory_clear(mem, true);
+    check(n_saved == state.size() && llama_state_seq_set_data(lctx, state.data(), state.size(), 0) == n_saved,
+        label + ": saves and restores");
+    add_singles(9);
+
+    while (pos + 64 <= (llama_pos) N_CTX) {
+        add(64);
+    }
+    add_singles((int) N_CTX - pos);
+    return res;
+}
+
+static bool same_bits(const std::vector<float> & a, const std::vector<float> & b) {
+    return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+}
+
+static void test_packed(const std::string & path, const std::vector<ggml_backend_dev_t> & devs, checker & check) {
+    const std::string dev = devs.empty() ? "CPU" : "GPU";
+    std::vector<float> few;
+    for (const int64_t top_k : {16, 0}) {
+        const std::string label = dev + (top_k ? ", 16 cells picked" : ", every cell picked");
+        llama_model_ptr model = load_model(path, devs, top_k);
+
+        // a watched context computes node by node, so the layouts are watched apart from the logits
+        for (const uint32_t n_seq_max : {1u, 2u}) {
+            span_watch w;
+            llama_context_ptr lctx = new_context(model.get(), n_seq_max, true, &w);
+            decode(lctx.get(), make_tokens(model.get(), 40, 1), 0, 0);
+            if (n_seq_max == 1) {
+                check(w.n_packed_set > 0 && w.n_packed_get == 0, label + ": one sequence packs its pooled keys and reads them with no gather");
+            } else {
+                check(w.n_packed_set == 0 && w.n_packed_get == 0, label + ": two sequences keep the pooled keys beside the rows");
+            }
+        }
+
+        llama_context_ptr packed      = new_context(model.get(), 1, true, nullptr, 4);
+        llama_context_ptr interleaved = new_context(model.get(), 2, true, nullptr, 4);
+        const std::vector<float> cur = run_sequence(packed.get(),      check, label + ", packed");
+        const std::vector<float> ref = run_sequence(interleaved.get(), check, label + ", interleaved");
+        check(same_bits(cur, ref), label + ": packed pooled keys compute the interleaved logits");
+
+        if (top_k) {
+            few = cur;
+        } else {
+            check(!same_bits(few, cur), dev + ": the picks change the logits");
+        }
+    }
+}
+
 static void test_device(const std::string & path, const std::vector<ggml_backend_dev_t> & devs, checker & check) {
     const std::string dev = devs.empty() ? "CPU" : "GPU";
     llama_model_ptr model = load_model(path, devs);
@@ -164,12 +261,12 @@ static void test_device(const std::string & path, const std::vector<ggml_backend
 
     {
         span_watch w;
-        llama_context_ptr lctx = new_context(model.get(), 1, true, &w);
+        llama_context_ptr lctx = new_context(model.get(), 2, true, &w);
         decode(lctx.get(), prompt, 0, 0);
         for (llama_pos i = 0; i < 6; ++i) {
             decode(lctx.get(), make_tokens(model.get(), 1, 100 + i), (llama_pos) prompt.size() + i, 0);
         }
-        check_spans(w, dev + ", one sequence", check);
+        check_spans(w, dev + ", one stream", check);
     }
 
     {
@@ -257,6 +354,7 @@ int main(int argc, char ** argv) {
                 throw std::runtime_error("missing " + path);
             }
             test_device(path, devs, check);
+            test_packed(path, devs, check);
         } catch (const std::exception & e) {
             fprintf(stderr, "%s\n", e.what());
             check(false, std::string(devs.empty() ? "CPU" : "GPU") + ": runs");
