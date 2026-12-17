@@ -220,6 +220,41 @@ static bool same_bits(const std::vector<float> & a, const std::vector<float> & b
     return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
 }
 
+// a copy to a sequence that the context was not built for leaves the first one able to decode
+static void test_packed_copy(llama_model * model, checker & check, const std::string & label) {
+    std::vector<float> logits[2];
+    for (const bool copy : {false, true}) {
+        llama_context_ptr lctx = new_context(model, 1, true, nullptr);
+        for (const int i : {0, 1, 2}) {
+            decode(lctx.get(), make_tokens(model, 64, 1 + i), 64*i, 0);
+        }
+        if (copy) {
+            llama_memory_seq_cp(llama_get_memory(lctx.get()), 0, 1, -1, -1);
+        }
+        logits[copy] = decode(lctx.get(), make_tokens(model, 8, 4), 192, 0);
+    }
+    check(same_bits(logits[0], logits[1]), label + ": a copy to a second sequence changes nothing");
+}
+
+// a state of the other layout is refused, and leaves the context empty and able to decode
+static void test_packed_refusal(llama_model * model, checker & check, const std::string & label) {
+    for (const uint32_t n_from : {1u, 2u}) {
+        llama_context_ptr from = new_context(model, n_from,     true, nullptr);
+        llama_context_ptr to   = new_context(model, 3 - n_from, true, nullptr);
+        llama_context_ptr ref  = new_context(model, 3 - n_from, true, nullptr);
+        decode(from.get(), make_tokens(model, 40, 1), 0, 0);
+
+        std::vector<uint8_t> state(llama_state_seq_get_size(from.get(), 0));
+        llama_state_seq_get_data(from.get(), state.data(), state.size(), 0);
+        const bool refused = llama_state_seq_set_data(to.get(), state.data(), state.size(), 0) == 0 &&
+            llama_memory_seq_pos_max(llama_get_memory(to.get()), 0) == -1;
+
+        const auto tokens = make_tokens(model, 40, 3);
+        check(refused && same_bits(decode(to.get(), tokens, 0, 0), decode(ref.get(), tokens, 0, 0)),
+            label + (n_from == 1 ? ": a packed state is refused by two sequences" : ": a state of two sequences is refused when packed"));
+    }
+}
+
 static void test_packed(const std::string & path, const std::vector<ggml_backend_dev_t> & devs, checker & check) {
     const std::string dev = devs.empty() ? "CPU" : "GPU";
     std::vector<float> few;
@@ -247,6 +282,8 @@ static void test_packed(const std::string & path, const std::vector<ggml_backend
 
         if (top_k) {
             few = cur;
+            test_packed_copy(model.get(), check, label);
+            test_packed_refusal(model.get(), check, label);
         } else {
             check(!same_bits(few, cur), dev + ": the picks change the logits");
         }
