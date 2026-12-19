@@ -79,7 +79,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                                         hparams.indexer_kpool, hparams.indexer_top_k));
     }
     // the reference groups the visible tokens in cache order and always keeps the tail
-    hparams.indexer_kpool_row         = 2; // raw key | pooled key
+    hparams.indexer_kpool_row         = 1; // raw key
     hparams.indexer_kpool_by_order    = true;
     hparams.indexer_kpool_select_tail = true;
 
@@ -850,16 +850,14 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
-    // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
+    // cache rows store the raw key: pooling precedes norm and rotation, so the raw key gets neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
 
-    ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
-    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
-    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ggml_reshape_3d(ctx0, k_raw, idx_dim, 1, n_tokens), inp_kpool->k_idxs, il));
 
-    // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
-    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+    // the raw keys and the persistent pooled keys, see llama_memory_hybrid_idx::mem_idx_stale
+    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il);
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);

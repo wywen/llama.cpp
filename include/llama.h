@@ -274,6 +274,9 @@ extern "C" {
     // indexer's); `buft` is the type llama would use, for KV_ROT the layer's own whatever its K/V were given. Return
     // `buft` (or NULL) to keep it. A type that leaves the layer's K/V without data (a zero-size placeholder) makes the
     // memory refuse shifts and whole states, see "K/V without data"
+    // A k-pool indexer's pooled keys (cache_idx_pool_l<il>) are asked for with the kind of its cache and the tag
+    // "idx_pool_". They are no part of a state and are pooled again after one is loaded, so without data they refuse
+    // nothing, but a graph rewrite must replace the ops that write and read them
     typedef ggml_backend_buffer_type_t (*llama_memory_buft_callback)(
             enum llama_memory_plan_buffer_kind kind, int32_t il, const char * tag,
             ggml_backend_buffer_type_t buft, void * user_data);

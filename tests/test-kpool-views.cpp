@@ -1,9 +1,11 @@
 // checks that the k-pool indexer of qwen4exp reads only the indexer cache cells in use, as attention's get_k does:
-//   - after a prompt shorter than the cache, every gather from the indexer cache and the scatter of the pooled keys
-//     span the n_kv cells in use, while the store of each token's row still addresses the whole cache
+//   - after a prompt shorter than the cache, every gather from the indexer cache and from the pooled keys and the scatter
+//     of the pooled keys span the n_kv cells in use, while the store of each token's row still addresses the whole cache
 //   - with a stream per sequence, a ubatch of one sequence spans the n_kv cells of its stream
 //   - a sequence copied into another stream re-pools its keys when it is next decoded, not in a ubatch of another
 //     stream, and computes the logits bitwise of a context that decodes it right after the copy
+//   - a state holds no pooled keys: a context that restores one re-pools them, and computes the logits bitwise of the
+//     context that saved it
 //
 // the model is written by test-llama-archs (-o <dir>)
 
@@ -34,11 +36,17 @@ static constexpr uint32_t N_CTX = 1024;
 // the KV caches pad the cells in use to 256, so a short prompt is read through 256 cells of each stream
 static constexpr int64_t N_KV = 256;
 
-// the rows of the indexer cache that the get_rows and set_rows nodes of the computed graphs address
-struct span_watch {
-    int64_t n_cells = 0;            // rows of the indexer cache storage, all streams
+// the rows of one tensor per layer that the get_rows and set_rows nodes of the computed graphs address
+struct tensor_spans {
+    const char * prefix;            // the tensor's name up to its layer
+    int64_t n_cells = 0;            // rows of the tensor, all streams
     std::vector<int64_t> get_rows;  // rows that each gather spans
     std::vector<int64_t> set_rows;  // rows that each store or scatter spans
+};
+
+struct span_watch {
+    tensor_spans rows   = { "cache_idx_k_l" };
+    tensor_spans pooled = { "cache_idx_pool_l" };
 };
 
 static bool watch_spans(ggml_tensor * t, bool ask, void * ud) {
@@ -48,18 +56,27 @@ static bool watch_spans(ggml_tensor * t, bool ask, void * ud) {
     // a gather reads its source; a scatter returns a view of the tensor that it writes
     const ggml_tensor * view = t->op == GGML_OP_GET_ROWS ? t->src[0] : t;
     const ggml_tensor * base = view->view_src ? view->view_src : view;
-    if (strncmp(ggml_get_name(base), "cache_idx_k_l", 13) != 0) {
-        return false;
-    }
     auto * w = (span_watch *) ud;
-    w->n_cells = base->ne[1]*base->ne[2];
-    const int64_t rows = (int64_t) ((ggml_nbytes(view) + base->nb[1] - 1)/base->nb[1]);
-    (t->op == GGML_OP_GET_ROWS ? w->get_rows : w->set_rows).push_back(rows);
+    for (tensor_spans * spans : { &w->rows, &w->pooled }) {
+        if (strncmp(ggml_get_name(base), spans->prefix, strlen(spans->prefix)) == 0) {
+            spans->n_cells = base->ne[1]*base->ne[2];
+            const int64_t rows = (int64_t) ((ggml_nbytes(view) + base->nb[1] - 1)/base->nb[1]);
+            (t->op == GGML_OP_GET_ROWS ? spans->get_rows : spans->set_rows).push_back(rows);
+        }
+    }
     return false;
 }
 
-static llama_model_ptr load_model(const std::string & path, std::vector<ggml_backend_dev_t> devs) {
+// top_k: the cells that the indexer picks for a token, 0 for the model's own, which picks all of a short prompt
+static llama_model_ptr load_model(const std::string & path, std::vector<ggml_backend_dev_t> devs, int64_t top_k = 0) {
     llama_model_params mparams = llama_model_default_params();
+    llama_model_kv_override overrides[2] = {};
+    if (top_k > 0) {
+        overrides[0].tag     = LLAMA_KV_OVERRIDE_TYPE_INT;
+        overrides[0].val_i64 = top_k;
+        snprintf(overrides[0].key, sizeof(overrides[0].key), "qwen4exp.attention.indexer.top_k");
+        mparams.kv_overrides = overrides;
+    }
     if (devs.empty()) {
         mparams.n_gpu_layers = 0;
     } else {
@@ -140,20 +157,34 @@ static bool all_equal(const std::vector<int64_t> & v, int64_t x) {
     return !v.empty();
 }
 
-// the gathers span n_kv cells, and the set_rows nodes either store into the whole cache or scatter into n_kv cells
+// the gathers and the scatters of the pooled keys span n_kv cells, the stores of the tokens' rows the whole cache
 static void check_spans(const span_watch & w, const std::string & label, checker & check) {
-    size_t n_scatter = 0;
-    bool   ok        = true;
-    for (int64_t rows : w.set_rows) {
-        n_scatter += rows == N_KV ? 1 : 0;
-        ok = ok && (rows == N_KV || rows == w.n_cells);
-    }
-    check(w.n_cells > N_KV && all_equal(w.get_rows, N_KV),
-        label + ": " + std::to_string(w.get_rows.size()) + " gathers span " + std::to_string(N_KV) + " of " +
-        std::to_string(w.n_cells) + " cells");
-    check(ok && n_scatter > 0 && n_scatter < w.set_rows.size(),
-        label + ": " + std::to_string(n_scatter) + " pooled-key scatters span " + std::to_string(N_KV) +
+    check(w.rows.n_cells > N_KV && w.pooled.n_cells == w.rows.n_cells && all_equal(w.rows.get_rows, N_KV) && all_equal(w.pooled.get_rows, N_KV),
+        label + ": " + std::to_string(w.rows.get_rows.size() + w.pooled.get_rows.size()) + " gathers span " + std::to_string(N_KV) + " of " +
+        std::to_string(w.rows.n_cells) + " cells");
+    check(all_equal(w.pooled.set_rows, N_KV) && all_equal(w.rows.set_rows, w.rows.n_cells),
+        label + ": " + std::to_string(w.pooled.set_rows.size()) + " pooled-key scatters span " + std::to_string(N_KV) +
         " cells, the stores the whole cache");
+}
+
+static void test_restore(llama_model * model, const std::string & dev, checker & check) {
+    const std::vector<llama_token> prompt = make_tokens(model, 40, 1);
+    const std::vector<llama_token> next   = make_tokens(model, 9, 3);
+
+    llama_context_ptr saved = new_context(model, 1, true, nullptr);
+    decode(saved.get(), prompt, 0, 0);
+    std::vector<uint8_t> state(llama_state_seq_get_size(saved.get(), 0));
+    const bool written = llama_state_seq_get_data(saved.get(), state.data(), state.size(), 0) == state.size();
+
+    // the restored cells hold another prompt's pooled keys before the restore
+    llama_context_ptr restored = new_context(model, 1, true, nullptr);
+    decode(restored.get(), make_tokens(model, 40, 2), 0, 0);
+    const bool read = llama_state_seq_set_data(restored.get(), state.data(), state.size(), 0) == state.size();
+
+    const std::vector<float> ref = decode(saved.get(),    next, (llama_pos) prompt.size(), 0);
+    const std::vector<float> cur = decode(restored.get(), next, (llama_pos) prompt.size(), 0);
+    check(written && read && cur.size() == ref.size() && memcmp(cur.data(), ref.data(), ref.size()*sizeof(float)) == 0,
+        dev + ", a restored sequence re-pools its keys and computes the logits of the saved one");
 }
 
 static void test_device(const std::string & path, const std::vector<ggml_backend_dev_t> & devs, checker & check) {
@@ -257,6 +288,7 @@ int main(int argc, char ** argv) {
                 throw std::runtime_error("missing " + path);
             }
             test_device(path, devs, check);
+            test_restore(load_model(path, devs, 16).get(), devs.empty() ? "CPU" : "GPU", check);
         } catch (const std::exception & e) {
             fprintf(stderr, "%s\n", e.what());
             check(false, std::string(devs.empty() ? "CPU" : "GPU") + ": runs");
