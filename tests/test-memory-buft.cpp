@@ -30,6 +30,7 @@
 #include "../src/llama-model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -182,7 +183,7 @@ static int32_t cache_layer(const char * name) {
 }
 
 // plays the caller: its graph rewrite backs each placed K/V tensor with a tensor of its own of the same shape and type,
-//     allocated in `buft` and zeroed, which takes the placed tensor's place among the graph's leafs, in its readers
+//     allocated in `buft`, which takes the placed tensor's place among the graph's leafs, in its readers
 //     and as the base of its views
 struct row_backer {
     ggml_backend_buffer_type_t buft = nullptr;
@@ -198,6 +199,15 @@ struct row_backer {
     int32_t n_unplaced = 0; // the cache tensors seen without data outside a placeholder buffer
     int32_t n_data     = 0; // the cache tensors seen with data
 
+    static bool is_pooled(const ggml_tensor * t) {
+        return strncmp(ggml_get_name(t), "cache_idx_pool_l", 16) == 0;
+    }
+
+    // the K/V start as zeros, the pooled keys as NaN: a graph reads only those that it or an earlier one wrote
+    static void reset(const backing & b) {
+        ggml_backend_buffer_clear(b.buf.get(), is_pooled(b.t) ? 0xff : 0);
+    }
+
     ggml_tensor * backing_of(ggml_tensor * placed) {
         backing & b = backed[placed];
         if (!b.t) {
@@ -206,21 +216,21 @@ struct row_backer {
             b.t = ggml_dup_tensor(b.ctx.get(), placed);
             ggml_set_name(b.t, ggml_get_name(placed));
             b.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(b.ctx.get(), buft));
-            ggml_backend_buffer_clear(b.buf.get(), 0);
+            reset(b);
         }
         return b.t;
     }
 
     void clear() {
         for (auto & [_, b] : backed) {
-            ggml_backend_buffer_clear(b.buf.get(), 0);
+            reset(b);
         }
     }
 
     // the caller's half of a cross-stream sequence copy, llama copies the rows of the other layers and pools the copy's keys again
     void copy_stream(size_t src, size_t dst) {
         for (auto & [_, b] : backed) {
-            if (strncmp(ggml_get_name(b.t), "cache_idx_pool_l", 16) == 0) {
+            if (is_pooled(b.t)) {
                 continue;
             }
             const size_t n = b.t->nb[2];
@@ -560,6 +570,43 @@ static void check_rot_set(llama_model * model, ggml_backend_buffer_type_t buft, 
         std::to_string(n_rot) + ", " + std::to_string(n_rot_placed) + " of placed layers)");
 }
 
+// the pooled indexer keys that the graphs read, a layer's gather at a time
+struct pooled_reads {
+    size_t n_gathers   = 0;
+    size_t n_unwritten = 0; // gathers of a key that is not finite
+};
+
+static bool watch_pooled_reads(ggml_tensor * t, bool ask, void * ud) {
+    if (t->op != GGML_OP_GET_ROWS || t->src[0]->view_src == nullptr || !row_backer::is_pooled(t->src[0]->view_src)) {
+        return false;
+    }
+    if (!ask) {
+        std::vector<float> keys(ggml_nelements(t));
+        ggml_backend_tensor_get(t, keys.data(), 0, ggml_nbytes(t));
+        auto * reads = (pooled_reads *) ud;
+        reads->n_gathers++;
+        reads->n_unwritten += !std::all_of(keys.begin(), keys.end(), [](float x) { return std::isfinite(x); });
+    }
+    return true;
+}
+
+// the graphs read no pooled key that none of them wrote, padded pools included: the caller's keys start as NaN
+static void check_pooled_reads(llama_model * model, ggml_backend_buffer_type_t buft, const scenario & sc, const std::string & what,
+        checker & check) {
+    qsa_hook hook;
+    hook.model = model;
+    row_backer backer;
+    backer.buft = buft;
+    pooled_reads reads;
+    llama_context_params cparams = make_cparams(&hook, &backer, sc.shape);
+    cparams.cb_eval           = watch_pooled_reads;
+    cparams.cb_eval_user_data = &reads;
+    llama_context_ptr lctx = new_context(model, cparams);
+    get_logits(lctx.get(), &backer, sc.seqs, sc.copied);
+    check(reads.n_gathers > 0 && reads.n_unwritten == 0, what + ": the graphs read only pooled keys that they wrote (" +
+        std::to_string(reads.n_unwritten) + " of " + std::to_string(reads.n_gathers) + " gathers read others)");
+}
+
 static void test_model(const std::string & path, const std::vector<ggml_backend_dev_t> & devs, checker & check) {
     const std::string stem = std::filesystem::path(path).stem().string() + (devs.empty() ? " (CPU)" : " (GPU)");
     printf("%s\n", stem.c_str());
@@ -589,6 +636,8 @@ static void test_model(const std::string & path, const std::vector<ggml_backend_
             what + ": the graphs read the placed K/V tensors (" + std::to_string(backer.backed.size()) + ")");
         check(!ref.empty() && got.size() == ref.size() && memcmp(got.data(), ref.data(), got.size()*sizeof(float)) == 0,
             what + ": logits backed by the caller's tensors are the stock context's, bitwise");
+
+        check_pooled_reads(model.get(), buft, sc, what, check);
 
         if (ggml_is_quantized(sc.shape.type_kv)) {
             check_rot_set(model.get(), buft, sc.shape, what, check);
