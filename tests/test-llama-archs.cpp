@@ -701,9 +701,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   arch == LLM_ARCH_MINIMAX_M3 ? n_head : uint32_t(64));
-    // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
-              arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(128));
+    // the Metal scoring op takes 128-wide keys only, and qwen4exp ropes them, so they can't be narrower than n_rot
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   uint32_t(128));
 
     // note: using a realistic top-k here makes the results unstable and hard to match between CPU and GPU
     //       a large value makes things deterministic since all data is selected by the indexer
