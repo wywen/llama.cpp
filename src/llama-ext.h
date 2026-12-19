@@ -205,7 +205,7 @@ LLAMA_API void llama_ple_ngram_rows(const llama_ple_ngram_params & params,
 //
 
 struct llama_memory_plan_tensor {
-    std::string name;                // e.g. cache_k_l3, cache_idx_k_l3, cache_r_l0, dsv4_csa_state_kv_l2, cache_k_rot_l3
+    std::string name;                // e.g. cache_k_l3, cache_idx_k_l3, cache_idx_pool_l3, cache_r_l0, dsv4_csa_state_kv_l2, cache_k_rot_l3
     int32_t     il;                  // layer from the trailing _l<N> of the name; -1 when it has none
     ggml_type   type;
     int64_t     ne[GGML_MAX_DIMS];

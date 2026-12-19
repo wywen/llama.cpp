@@ -1,5 +1,5 @@
 // checks llama_context_params.cb_memory_buft with a hook that places the K/V of the sparse attention layers of qwen4exp
-// (llama_model_kv_rows_layer) on a placeholder buffer type, whose buffers are size 0 and leave their tensors without data:
+// (llama_model_kv_rows_layer) and their pooled indexer keys on a placeholder buffer type, whose buffers are size 0 and leave their tensors without data:
 //   - the hook is asked for the K/V of every layer of both KV caches, by kind, layer and tag, and for each rotation
 //     matrix; the memory places the tensors on the types it answers
 //   - the placed K/V tensors and their stream views have no data; the rotation matrices of the placed layers stay on
@@ -162,20 +162,23 @@ static ggml_backend_buffer_type_t place_qsa(llama_memory_plan_buffer_kind kind, 
         ggml_backend_buffer_type_t buft, void * ud) {
     auto * hook = (qsa_hook *) ud;
     const bool kv    = kind == LLAMA_MEMORY_PLAN_BUFFER_KV || kind == LLAMA_MEMORY_PLAN_BUFFER_KV_SWA;
-    const bool place = kv && tag[0] == 0 && il >= 0 && llama_model_kv_rows_layer(*hook->model, (uint32_t) il);
+    const bool place = kv && (tag[0] == 0 || strcmp(tag, "idx_pool_") == 0) && il >= 0 && llama_model_kv_rows_layer(*hook->model, (uint32_t) il);
     ggml_backend_buffer_type_t answer = place ? placeholder_of(buft) : nullptr;
     hook->asked.push_back({ kind, il, tag, buft, answer });
     return answer;
 }
 
-// the layer of an attention K/V cache tensor, cache_k_l<il> or cache_v_l<il>; -1 for any other tensor
+// the layer of an attention K/V cache tensor or of pooled indexer keys, <prefix><il>; -1 for any other tensor
 static int32_t cache_layer(const char * name) {
-    if (strncmp(name, "cache_k_l", 9) != 0 && strncmp(name, "cache_v_l", 9) != 0) {
-        return -1;
+    for (const char * prefix : { "cache_k_l", "cache_v_l", "cache_idx_pool_l" }) {
+        const size_t n = strlen(prefix);
+        if (strncmp(name, prefix, n) == 0) {
+            char * end = nullptr;
+            const long il = strtol(name + n, &end, 10);
+            return end != name + n && *end == 0 ? (int32_t) il : -1;
+        }
     }
-    char * end = nullptr;
-    const long il = strtol(name + 9, &end, 10);
-    return end != name + 9 && *end == 0 ? (int32_t) il : -1;
+    return -1;
 }
 
 // plays the caller: its graph rewrite backs each placed K/V tensor with a tensor of its own of the same shape and type,
@@ -214,9 +217,12 @@ struct row_backer {
         }
     }
 
-    // the caller's half of a cross-stream sequence copy, llama copies the rows of the other layers
+    // the caller's half of a cross-stream sequence copy, llama copies the rows of the other layers and pools the copy's keys again
     void copy_stream(size_t src, size_t dst) {
         for (auto & [_, b] : backed) {
+            if (strncmp(ggml_get_name(b.t), "cache_idx_pool_l", 16) == 0) {
+                continue;
+            }
             const size_t n = b.t->nb[2];
             std::vector<uint8_t> rows(n);
             ggml_backend_tensor_get(b.t, rows.data(), src*n, n);
@@ -429,7 +435,7 @@ static std::vector<scenario> make_scenarios(const llama_model * model) {
     };
 }
 
-// the hook was asked for every layer's K/V of both caches and for each rotation matrix, and the memory placed the
+// the hook was asked for every layer's K/V of both caches, its pooled indexer keys and each rotation matrix, and the memory placed the
 //     tensors on its answers; returns the number of layers placed on a placeholder
 static int32_t check_asked(llama_context * lctx, const qsa_hook & hook, const std::string & what, checker & check) {
     llama_memory_hybrid_idx * mem = memory_of(lctx);
@@ -460,6 +466,10 @@ static int32_t check_asked(llama_context * lctx, const qsa_hook & hook, const st
             }
         }
     }
+    for (const uint32_t il : mem->get_mem_idx() ? mem->get_mem_idx()->get_layer_ids() : std::vector<uint32_t>()) {
+        const asked_buft * a = hook.find(true, (int32_t) il, "idx_pool_");
+        ok = ok && a != nullptr && buft_of(mem->get_kpool_keys((int32_t) il)) == (a->answer ? a->answer : a->buft);
+    }
     check(ok && n_placed > 0, what + ": the hook is asked per kind, layer and tag, and its answers place the tensors (" +
         std::to_string(n_placed) + " layers placed)");
     return n_placed;
@@ -474,9 +484,9 @@ static void check_placed_without_data(llama_context * lctx, int32_t n_placed, co
         ok = ok && t->data == nullptr && is_placeholder(buft_of(t));
         n_views += t->view_src != nullptr;
     }
-    // the K and V of each placed layer, each with one view per stream
+    // the K and V of each placed layer, each with one view per stream, and its pooled indexer keys
     const size_t n_kv = 2*(size_t) n_placed;
-    check(ok && g_placed.size() == n_kv*(1 + n_stream) && n_views == n_kv*n_stream,
+    check(ok && g_placed.size() == n_kv*(1 + n_stream) + n_placed && n_views == n_kv*n_stream,
         what + ": the placed K/V tensors and their stream views have no data (" + std::to_string(g_placed.size()) + ")");
 }
 
