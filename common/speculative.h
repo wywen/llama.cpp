@@ -53,8 +53,6 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
-typedef void (*common_speculative_draft_step_cb)(void * user, llama_context * ctx_dft, int32_t i_out, int32_t step);
-
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -81,11 +79,6 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
-
-    // optional observer called after each draft step's decode and before its token is sampled, with
-    // the output row holding the step's logits; only the MTP draft calls it
-    common_speculative_draft_step_cb on_step      = nullptr;
-    void *                           on_step_user = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -93,24 +86,8 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
-// forget the state carried across process() calls for seq_id; call when the sequence's memory is cleared
-void common_speculative_reset(common_speculative * spec, llama_seq_id seq_id);
-
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
-
-// common_speculative_process, except that an MTP draft with a single head and memory of its own does not run its
-// catch-up decode: the next common_speculative_draft writes the rows common_speculative_accept keeps, in the graph of
-// its first step where that draft runs the MTP draft and alone otherwise, or common_speculative_flush writes them
-// alone. The rows read the target's hidden states of this batch, so draft or flush before the target's next decode.
-// A process call that finds rows unwritten fails after processing its batch. A write of them that fails fails a flush
-// or get_state call, and inside common_speculative_draft it is logged and leaves no draft, as a failed draft step does.
-// Either way the draft drops the rows and goes on without them, which costs acceptance and not output. A batch that
-// interleaves sequences, and every other draft, processes as common_speculative_process does.
-bool common_speculative_process_deferred(common_speculative * spec, const common_batch & batch);
-
-// write the catch-up common_speculative_process_deferred left, in one graph; true where none was left
-bool common_speculative_flush(common_speculative * spec);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
@@ -118,8 +95,7 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
-// (optional) get/set internal state; get writes a deferred catch-up first and fails where that write fails. A caller
-// that saves the draft's memory beside the state saves it after get, or after common_speculative_flush
+// (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
