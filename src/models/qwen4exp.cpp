@@ -897,6 +897,10 @@ public:
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+        // a caller that rewrites the graph (cb_sched_new) finds the selection as the mask of the attention
+        if (cparams.cb_sched_new != nullptr) {
+            return 0;
+        }
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }

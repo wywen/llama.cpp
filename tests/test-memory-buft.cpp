@@ -345,6 +345,10 @@ static llama_context_params make_cparams(qsa_hook * hook, row_backer * backer, c
     if (backer) {
         cparams.cb_sched_new           = install_rewrite_caches;
         cparams.cb_sched_new_user_data = backer;
+    } else {
+        // a callback that installs nothing: the sparse attention keeps the mask form that the caller's rewrite reads,
+        // which is not bitwise the row lists of a context without a callback
+        cparams.cb_sched_new = [](ggml_backend_sched_t, llama_context *, void *) { return true; };
     }
     return cparams;
 }
