@@ -443,7 +443,10 @@ static void test_backend(ggml_backend_t backend) {
 
         CHECK(ggml_backend_sched_get_buffer_size(sched, backend) == 2u << 20);
 
+        // the graph stays allocated until the scheduler is reset, so a context can compute it again
+        CHECK(ggml_backend_sched_can_reuse(sched));
         ggml_backend_sched_reset(sched);
+        CHECK(!ggml_backend_sched_can_reuse(sched));
         ggml_free(g.ctx);
         ggml_free(c.ctx_copies);
         c.ctx_copies = ggml_init(cparams);
@@ -606,6 +609,39 @@ static void test_backend(ggml_backend_t backend) {
             c.keep_assigned = false;
             install(measuring);
         }
+        ggml_free(c.ctx_copies);
+        c.ctx_copies = ggml_init(cparams);
+    }
+
+    // a scheduler that grows to fit the graph keeps the copies named before it grew
+    {
+        ggml_backend_sched_t small = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 4, false, true);
+        CHECK(ggml_backend_sched_set_driver(small, &calls));
+        for (auto & [buft, bufs] : c.buffers) {
+            CHECK(ggml_backend_sched_set_compute_buffers(small, buft, bufs.data(), (int) bufs.size()));
+        }
+        c.mode   = ALLOC_PACKED;
+        c.splits = SPLITS_DERIVED;
+        test_graph g = build_graph(w);
+        std::vector<ggml_tensor *> named;
+        if (!on_cpu) {
+            const std::pair<ggml_tensor *, ggml_backend_t> reads[] = { { g.a, backend }, { g.h->src[0], cpu }, { g.h, backend } };
+            for (const auto & [src, reader] : reads) {
+                ggml_tensor * copy = ggml_new_tensor(c.ctx_copies, src->type, GGML_MAX_DIMS, src->ne);
+                ggml_backend_sched_set_tensor_copy(small, src, reader, copy);
+                named.push_back(copy);
+            }
+        }
+        c.name_copies = false;
+        std::vector<float> out;
+        CHECK(compute(small, g, out));
+        CHECK(out == ref);
+        for (const ggml_tensor * copy : named) {
+            CHECK(copy->data != nullptr);
+        }
+        c.name_copies = true;
+        ggml_free(g.ctx);
+        ggml_backend_sched_free(small);
         ggml_free(c.ctx_copies);
         c.ctx_copies = ggml_init(cparams);
     }

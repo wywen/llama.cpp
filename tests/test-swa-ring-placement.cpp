@@ -187,6 +187,7 @@ struct coverage {
     int n_ring      = 0;
     int n_whole     = 0; // rings that hold the whole context, so they never wrap
     int n_spec_only = 0; // memories that remove only a recurrent rollback's worth of tokens
+    int n_no_rollback = 0; // memories that remove no tokens
     int n_trunc     = 0;
 };
 
@@ -275,10 +276,16 @@ static void test_model(const std::string & path, coverage & cov) {
     if (!can_truncate) {
         // a recurrent memory removes as many tokens as it keeps rollback snapshots
         llama_context * ctx_rs = make_ctx(model, { 1, false, 8 });
-        runner r_rs { ctx_rs, n_vocab };
-        expect(ctx_rs && spec_loop(r_rs, ctx_rs, C, true), name, "speculative rollback loops keep p at p % C (n_rs_seq 8)");
-        printf("%-40s removes only rollbacks of up to 8 tokens: only the speculative scenario run\n", name.c_str());
-        cov.n_spec_only++;
+        if (ctx_rs && llama_n_rs_seq(ctx_rs) == 0) {
+            // the context keeps no snapshots for an architecture without recurrent rollback
+            printf("%-40s removes no tokens: rollback scenarios not run\n", name.c_str());
+            cov.n_no_rollback++;
+        } else {
+            runner r_rs { ctx_rs, n_vocab };
+            expect(ctx_rs && spec_loop(r_rs, ctx_rs, C, true), name, "speculative rollback loops keep p at p % C (n_rs_seq 8)");
+            printf("%-40s removes only rollbacks of up to 8 tokens: only the speculative scenario run\n", name.c_str());
+            cov.n_spec_only++;
+        }
         llama_free(ctx_rs);
     } else {
         cov.n_trunc++;
@@ -468,9 +475,9 @@ int main(int argc, char ** argv) {
     llama_backend_free();
 
     // a run that found no ring, or never ran a truncation, asserted nothing about them
-    printf("coverage: %d models, %d with a ring (%d hold the whole context, %d remove only rollbacks), "
+    printf("coverage: %d models, %d with a ring (%d hold the whole context, %d remove only rollbacks, %d remove no tokens), "
             "%d ran the truncation scenarios\n",
-            cov.n_models, cov.n_ring, cov.n_whole, cov.n_spec_only, cov.n_trunc);
+            cov.n_models, cov.n_ring, cov.n_whole, cov.n_spec_only, cov.n_no_rollback, cov.n_trunc);
 
     if (cov.n_ring == 0 || cov.n_trunc == 0) {
         fprintf(stderr, "FAIL: the run did not cover the placement\n");
