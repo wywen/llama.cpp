@@ -70,8 +70,9 @@ const step steps[] = {
     { 0, false },
 };
 
-int check_model(const std::string & path) {
-    const std::string name = std::filesystem::path(path).filename().string();
+// a unified cache of two sequences probes the row lists of its dense layers too, one sequence probes only the sparse ones
+int check_model(const std::string & path, bool unified) {
+    const std::string name = std::filesystem::path(path).filename().string() + (unified ? " unified" : "");
 
     llama_model_params mparams = llama_model_default_params();
     static ggml_backend_dev_t no_devices[] = { nullptr };
@@ -87,7 +88,8 @@ int check_model(const std::string & path) {
     cparams.n_ctx                      = 256;
     cparams.n_batch                    = 64;
     cparams.n_ubatch                   = 64;
-    cparams.n_seq_max                  = 1;
+    cparams.n_seq_max                  = unified ? 2 : 1;
+    cparams.kv_unified                 = unified;
     cparams.n_threads                  = 2;
     cparams.n_threads_batch            = 2;
     cparams.cb_sched_new               = install_count_rewrite;
@@ -103,7 +105,8 @@ int check_model(const std::string & path) {
 
     const bool sparse = name.rfind("qwen4exp", 0) == 0;
 
-    int n_fail = 0;
+    int n_fail         = 0;
+    int n_reused_total = 0;
     for (size_t i = 0; i < sizeof(steps)/sizeof(steps[0]); ++i) {
         const step & s = steps[i];
         llama_set_graph_variant(ctx.get(), s.variant);
@@ -115,6 +118,7 @@ int check_model(const std::string & path) {
         }
         const size_t  calls    = count.n_alloc - before;
         const int32_t n_reused = llama_perf_context(ctx.get()).n_reused - reused;
+        n_reused_total += n_reused;
         if (sparse && !s.rebuilds) {
             continue; // a sparse attention graph also follows the pools its tokens complete
         }
@@ -126,6 +130,10 @@ int check_model(const std::string & path) {
 
     if ((count.n_masks > 0) != sparse || count.n_lists != 0) {
         printf("  %-24s %zu graphs with a sparse selection mask, %zu with row lists  FAIL\n", name.c_str(), count.n_masks, count.n_lists);
+        ++n_fail;
+    }
+    if (n_reused_total == 0) {
+        printf("  %-24s reused no graph  FAIL\n", name.c_str());
         ++n_fail;
     }
     return n_fail;
@@ -159,7 +167,8 @@ int main(int argc, char ** argv) {
             ++n_fail;
             continue;
         }
-        n_fail += check_model(path.string());
+        n_fail += check_model(path.string(), false);
+        n_fail += check_model(path.string(), true);
     }
 
     llama_backend_free();
