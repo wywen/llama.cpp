@@ -4,6 +4,9 @@
 // rewrite for a computed graph (GGML_BACKEND_SCHED_REWRITE_ALLOC). A decode under the variant of the previous one
 // reuses its graph and does not call the rewrite; a decode under another variant builds the graph again and calls it
 // once.
+//
+// The sparse attention graphs of a context with a scheduler callback attend through a mask, never through row lists, also
+// in the graphs that probe the backends: the rewrite of the callback reads the selection from the mask.
 
 #include "llama.h"
 #include "llama-cpp.h"
@@ -20,14 +23,26 @@
 
 namespace {
 
-const char * const variant_models[] = { "llama-dense.gguf", "qwen3moe-moe.gguf" };
+const char * const variant_models[] = { "llama-dense.gguf", "qwen3moe-moe.gguf", "qwen4exp-moe.gguf" };
 
 struct rewrite_count {
     size_t n_alloc = 0;
+    size_t n_masks = 0; // graphs with a sparse selection mask
+    size_t n_lists = 0; // graphs with a sparse selection as row lists
 };
 
-bool count_rewrite(ggml_backend_sched_t /*sched*/, ggml_cgraph * /*gf*/, ggml_backend_sched_rewrite_purpose purpose, void * user_data) {
-    static_cast<rewrite_count *>(user_data)->n_alloc += purpose == GGML_BACKEND_SCHED_REWRITE_ALLOC;
+bool count_rewrite(ggml_backend_sched_t /*sched*/, ggml_cgraph * gf, ggml_backend_sched_rewrite_purpose purpose, void * user_data) {
+    auto * count = static_cast<rewrite_count *>(user_data);
+    count->n_alloc += purpose == GGML_BACKEND_SCHED_REWRITE_ALLOC;
+    bool mask = false;
+    bool list = false;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const char * name = ggml_get_name(ggml_graph_node(gf, i));
+        list = list || strncmp(name, "indexer_sel_rows", 16) == 0;
+        mask = mask || strncmp(name, "kq_mask_qsa", 11) == 0;
+    }
+    count->n_masks += mask;
+    count->n_lists += list;
     return true;
 }
 
@@ -86,6 +101,8 @@ int check_model(const std::string & path) {
     const llama_vocab * vocab = llama_model_get_vocab(model.get());
     llama_token         token = 1 % llama_vocab_n_tokens(vocab);
 
+    const bool sparse = name.rfind("qwen4exp", 0) == 0;
+
     int n_fail = 0;
     for (size_t i = 0; i < sizeof(steps)/sizeof(steps[0]); ++i) {
         const step & s = steps[i];
@@ -98,10 +115,18 @@ int check_model(const std::string & path) {
         }
         const size_t  calls    = count.n_alloc - before;
         const int32_t n_reused = llama_perf_context(ctx.get()).n_reused - reused;
+        if (sparse && !s.rebuilds) {
+            continue; // a sparse attention graph also follows the pools its tokens complete
+        }
         const bool    ok       = s.rebuilds ? calls == 1 && n_reused == 0 : calls == 0 && n_reused == 1;
         printf("  %-24s decode %zu, variant %u: %zu rewrite calls, %d reused, expected %s  %s\n", name.c_str(), i,
             s.variant, calls, n_reused, s.rebuilds ? "a rebuild" : "a reuse", ok ? "OK" : "FAIL");
         n_fail += ok ? 0 : 1;
+    }
+
+    if ((count.n_masks > 0) != sparse || count.n_lists != 0) {
+        printf("  %-24s %zu graphs with a sparse selection mask, %zu with row lists  FAIL\n", name.c_str(), count.n_masks, count.n_lists);
+        ++n_fail;
     }
     return n_fail;
 }
