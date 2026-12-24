@@ -75,6 +75,7 @@ struct ggml_metal {
 
     // buffers to release after async Metal operations complete
     // if Metal released them, it would do so on a Metal-internal thread without an autorelease pool, which could cause leaks
+    // each entry is an array of the operation's command buffer and the buffer it uses
     NSMutableArray * buf_refs;
 
     // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
@@ -357,6 +358,32 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
     }
 }
 
+// release the buffers and the extra command buffers of the async operations that have completed, without waiting for
+// the others. a command buffer that failed is kept for ggml_metal_synchronize to report
+static void ggml_metal_release_completed(ggml_metal_t ctx) {
+    @autoreleasepool {
+        NSIndexSet * done = [ctx->buf_refs indexesOfObjectsPassingTest:^BOOL(NSArray * ref, NSUInteger idx, BOOL * stop) {
+            (void) idx;
+            (void) stop;
+            return [(id<MTLCommandBuffer>) ref[0] status] == MTLCommandBufferStatusCompleted;
+        }];
+        [ctx->buf_refs removeObjectsAtIndexes:done];
+
+        // cmd_buf_last is not retained, so its command buffer has to stay
+        NSIndexSet * done_ext = [ctx->cmd_bufs_ext indexesOfObjectsPassingTest:^BOOL(id<MTLCommandBuffer> cmd_buf, NSUInteger idx, BOOL * stop) {
+            (void) idx;
+            (void) stop;
+            return cmd_buf != ctx->cmd_buf_last && [cmd_buf status] == MTLCommandBufferStatusCompleted;
+        }];
+        [ctx->cmd_bufs_ext enumerateObjectsAtIndexes:done_ext options:0 usingBlock:^(id<MTLCommandBuffer> cmd_buf, NSUInteger idx, BOOL * stop) {
+            (void) idx;
+            (void) stop;
+            [cmd_buf release];
+        }];
+        [ctx->cmd_bufs_ext removeObjectsAtIndexes:done_ext];
+    }
+}
+
 static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
     if (!t) {
         return (struct ggml_metal_buffer_id) { nil, 0 };
@@ -404,6 +431,8 @@ static int ggml_metal_encode_range(ggml_metal_t ctx, ggml_metal_cmd_buf_t cmd_bu
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_metal_release_completed(ctx);
+
     @autoreleasepool {
         // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -435,7 +464,7 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
         [encoder endEncoding];
         [cmd_buf commit];
 
-        [ctx->buf_refs addObject:buf_src];
+        [ctx->buf_refs addObject:@[cmd_buf, buf_src]];
         [buf_src release];
 
         // do not wait here for completion
@@ -450,6 +479,8 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 }
 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    ggml_metal_release_completed(ctx);
+
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
@@ -481,7 +512,7 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
         [encoder endEncoding];
         [cmd_buf commit];
 
-        [ctx->buf_refs addObject:buf_dst];
+        [ctx->buf_refs addObject:@[cmd_buf, buf_dst]];
         [buf_dst release];
 
         // do not wait here for completion

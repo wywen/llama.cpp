@@ -496,6 +496,11 @@ if (APPLE)
 endif()
 
 if (GGML_METAL AND NOT GGML_BACKEND_DL)
+    # queues asynchronous copies nobody waits for and watches the device's memory; skips without a Metal device
+    llama_build_and_test(test-metal-async-copies.cpp LINK ggml)
+endif()
+
+if (GGML_METAL AND NOT GGML_BACKEND_DL)
     # resolves tensors of a buffer over caller-made Metal buffers through its range table and computes on them; skips
     # without a device
     llama_build_and_test(test-metal-range-buffer.cpp metal-nocopy-buffer.mm  LABEL "main behavior backend"  LINK ggml ggml-metal)
