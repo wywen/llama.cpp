@@ -2529,7 +2529,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // select top n_group_used expert groups
     // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
-    if (hparams.n_expert_groups > 1 && n_tokens > 0) {
+    // note: a graph of no tokens (no-output batch) selects groups too, so that its shape does not depend on the outputs
+    if (hparams.n_expert_groups > 1) {
         const int64_t n_exp_per_group = n_expert / hparams.n_expert_groups;
 
         // organize experts into n_expert_groups
