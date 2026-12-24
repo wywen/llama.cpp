@@ -1349,6 +1349,17 @@ extern "C" {
     // (GGML_BACKEND_SCHED_REWRITE_RESERVE) must cover every variant the caller uses.
     LLAMA_API void llama_set_graph_variant(struct llama_context * ctx, uint32_t variant);
 
+    // Set the slot the following graphs are kept in, initially 0. The context reuses the last graph of the slot if it
+    // still fits the batch, whichever graphs other slots computed since, and else builds the slot's graph again.
+    // Slots need a scheduler driver that allocates (ggml_backend_sched_set_driver), as every kept graph keeps its
+    // addresses in the compute buffers; a driver that moves the buffers drops the kept graphs (llama_drop_graph_slots).
+    // Returns false, changing nothing, without such a driver
+    LLAMA_API bool   llama_set_graph_slot  (struct llama_context * ctx, uint32_t slot);
+    // Drop the graphs of every slot: the next graph of each is built again. The slot in use stays
+    LLAMA_API void   llama_drop_graph_slots(struct llama_context * ctx);
+    // The host memory of the slot's graphs in bytes, 0 for a slot that holds none
+    LLAMA_API size_t llama_graph_slot_size (struct llama_context * ctx, uint32_t slot);
+
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 

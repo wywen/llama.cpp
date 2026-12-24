@@ -457,7 +457,7 @@ extern "C" {
     GGML_API ggml_backend_sched_graph_state_t ggml_backend_sched_graph_state_new (ggml_backend_sched_t sched, size_t graph_size);
     // Synchronize the scheduler first if it computed the graph of `state`
     GGML_API void                             ggml_backend_sched_graph_state_free(ggml_backend_sched_graph_state_t state);
-    // The host memory of `state`, in bytes
+    // The host memory of `state`, in bytes; NULL is the state the scheduler holds
     GGML_API size_t                           ggml_backend_sched_graph_state_size(ggml_backend_sched_t sched, ggml_backend_sched_graph_state_t state);
     // Exchanges the scheduler's state with `state`, which was made for this scheduler
     // Returns false, changing nothing, without a driver that allocates

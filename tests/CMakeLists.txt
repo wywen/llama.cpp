@@ -318,6 +318,15 @@ set_tests_properties(test-llama-context PROPERTIES
     FIXTURES_REQUIRED generate-models
 )
 
+# Test that a context keeps a graph per slot, using the generated dummy models
+llama_build(test-graph-slots.cpp)
+llama_test(
+    test-graph-slots
+    LABEL main
+    ARGS --models "${MODEL_DIR}"
+)
+set_tests_properties(test-graph-slots PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # Test that the graph variant keys graph reuse, using the generated dummy models
 llama_build(test-graph-variant.cpp)
 llama_test(
@@ -601,7 +610,7 @@ endif()
 
 # tests/sched-driver.h cuts a split's graph into views for the eval callback (ggml-impl.h)
 foreach(sched_driver_test
-        test-alloc test-graph-variant test-memory-buft test-plan-context
+        test-alloc test-graph-slots test-graph-variant test-memory-buft test-plan-context
         test-sched-caller-alloc test-sched-graph-rewrite test-sched-split-compute)
     if (TARGET ${sched_driver_test})
         target_include_directories(${sched_driver_test} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)

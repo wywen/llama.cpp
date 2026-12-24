@@ -3166,7 +3166,10 @@ void ggml_backend_sched_graph_state_free(ggml_backend_sched_graph_state_t state)
 }
 
 size_t ggml_backend_sched_graph_state_size(ggml_backend_sched_t sched, ggml_backend_sched_graph_state_t state) {
-    GGML_ASSERT(sched && state);
+    GGML_ASSERT(sched);
+    if (state == NULL) {
+        state = sched;
+    }
     const size_t n_backends = sched->n_backends;
     size_t size = sizeof(*state);
     size += ggml_bitset_size(state->hash_set.size) * sizeof(ggml_bitset_t);

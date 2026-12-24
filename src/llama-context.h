@@ -164,6 +164,11 @@ struct llama_context {
 
     // the caller's value that the following graphs are built for, see llama_set_graph_variant
     void set_graph_variant(uint32_t variant);
+
+    // see llama_set_graph_slot
+    bool   set_graph_slot(uint32_t slot);
+    void   drop_graph_slots();
+    size_t graph_slot_size(uint32_t slot) const;
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -343,6 +348,9 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+
+    // frees the graphs of the slots that are not in use, once the backends are done with them
+    void free_kept_graphs();
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -542,6 +550,16 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // the graphs of a slot that is not in use
+    struct graph_slot {
+        std::array<llm_graph_result_ptr, 2> res;
+        llm_graph_result * res_active = nullptr;
+        ggml_backend_sched_graph_state_ptr state; // NULL for the slot in use and for one that holds no graph
+    };
+
+    std::vector<graph_slot> graph_slots;
+    uint32_t                graph_slot_cur = 0; // its graphs are gf_res_prev and the ones the scheduler holds
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
