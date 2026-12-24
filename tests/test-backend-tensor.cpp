@@ -389,6 +389,34 @@ static bool test_buft_queries_and_alloc(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+// verify that a MUL_MAT_ID over no rows takes no more memory than the same node over one row
+static bool test_mul_mat_id_no_rows(ggml_backend_buffer_type_t buft) {
+    for (const int64_t n_expert : { 1, 2, 8 }) {
+        size_t sizes[2];
+        for (const int64_t n_rows : { 0, 1 }) {
+            ggml_init_params params = {};
+            params.mem_size = ggml_tensor_overhead()*4;
+            params.no_alloc = true;
+
+            ggml_context_ptr ctx(ggml_init(params));
+            if (!ctx) {
+                return false;
+            }
+
+            ggml_tensor * as  = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 32, 16, n_expert);
+            ggml_tensor * b   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 32, 1, n_rows);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_rows);
+
+            sizes[n_rows] = ggml_backend_buft_get_alloc_size(buft, ggml_mul_mat_id(ctx.get(), as, b, ids));
+        }
+        if (sizes[0] > sizes[1]) {
+            fprintf(stderr, "mul_mat_id: n_expert=%lld no rows take %zu bytes, one row %zu\n", (long long) n_expert, sizes[0], sizes[1]);
+            return false;
+        }
+    }
+    return true;
+}
+
 // verify get_tensor on Q4_0 and Q8_0 views including shape mismatches and nonzero view_offs
 static bool test_quant_view_get(ggml_backend_buffer_type_t buft) {
     // CANN restores Q4_0 and Q8_0 with the view shape. That failure is separate.
@@ -473,7 +501,7 @@ static bool test_quant_view_get(ggml_backend_buffer_type_t buft) {
 
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
-    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft) && test_quant_view_get(buft);
+    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft) && test_quant_view_get(buft) && test_mul_mat_id_no_rows(buft);
 }
 
 //

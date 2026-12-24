@@ -3169,13 +3169,17 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 }
 
 // upper bound on the number of entry tiles emitted by kernel_mul_mm_id_map0: the full tiles
-// over all entries plus at most one partial tile per expert
+// over all entries plus at most one partial tile per expert, none where there are no entries
 static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
     const int64_t ne21 = op->src[2]->ne[1]; // n_token
 
     const int64_t n_rows = ne20*ne21;
+    if (n_rows == 0) {
+        return 0;
+    }
+
     const int64_t tiles  = (n_rows + 31)/32 + (ne02 < n_rows ? ne02 : n_rows) - 1;
 
     return n_rows < tiles ? n_rows : tiles;
