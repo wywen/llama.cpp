@@ -445,6 +445,24 @@ extern "C" {
     // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
     GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
 
+    // What a scheduler holds about one graph: its splits, the backends of its tensors and their copies.
+    // Swapping it out keeps an allocated graph while the scheduler runs others. Swapped back in, the graph computes
+    // again without ggml_backend_sched_alloc_graph: call ggml_backend_sched_prepare_graph and set every input, as other
+    // graphs may have used the memory of any of its tensors in between.
+    // Only for a scheduler whose driver allocates (ggml_backend_sched_set_driver). Reset or free every state when the
+    // compute buffers or the driver change; the graph and its tensors must outlive the state that holds them
+    typedef struct ggml_backend_sched_graph_state * ggml_backend_sched_graph_state_t;
+
+    // An empty state for graphs of up to `graph_size` nodes and leafs, NULL without a driver that allocates
+    GGML_API ggml_backend_sched_graph_state_t ggml_backend_sched_graph_state_new (ggml_backend_sched_t sched, size_t graph_size);
+    // Synchronize the scheduler first if it computed the graph of `state`
+    GGML_API void                             ggml_backend_sched_graph_state_free(ggml_backend_sched_graph_state_t state);
+    // The host memory of `state`, in bytes
+    GGML_API size_t                           ggml_backend_sched_graph_state_size(ggml_backend_sched_t sched, ggml_backend_sched_graph_state_t state);
+    // Exchanges the scheduler's state with `state`, which was made for this scheduler
+    // Returns false, changing nothing, without a driver that allocates
+    GGML_API bool                             ggml_backend_sched_swap_graph_state(ggml_backend_sched_t sched, ggml_backend_sched_graph_state_t state);
+
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
 

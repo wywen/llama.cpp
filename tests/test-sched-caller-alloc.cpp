@@ -31,7 +31,7 @@ struct test_graph {
 };
 
 // out = sqr(softmax(cont(transpose(scale_inplace(w x a))))) + softmax(...), with the sqr on the CPU
-static test_graph build_graph(ggml_tensor * w) {
+static test_graph build_graph(ggml_tensor * w, float scale = 0.5f) {
     ggml_init_params params = { 32*ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false), nullptr, true };
     ggml_context * ctx = ggml_init(params);
     ggml_cgraph * graph = ggml_new_graph_custom(ctx, 32, false);
@@ -40,7 +40,7 @@ static test_graph build_graph(ggml_tensor * w) {
     ggml_set_name(a, "a");
     ggml_set_input(a);
     ggml_tensor * c = ggml_mul_mat(ctx, w, a);
-    ggml_tensor * d = ggml_scale_inplace(ctx, c, 0.5f);
+    ggml_tensor * d = ggml_scale_inplace(ctx, c, scale);
     ggml_tensor * f = ggml_cont(ctx, ggml_transpose(ctx, d));
     ggml_tensor * g = ggml_soft_max(ctx, f);
     ggml_tensor * h = ggml_sqr(ctx, g);
@@ -608,6 +608,82 @@ static void test_backend(ggml_backend_t backend) {
             CHECK(c.n_measures == 6);
             c.keep_assigned = false;
             install(measuring);
+        }
+        ggml_free(c.ctx_copies);
+        c.ctx_copies = ggml_init(cparams);
+    }
+
+    // two graphs kept in turn on one scheduler: each computes again as it first did, without being allocated again,
+    // though both use the same memory
+    {
+        ggml_backend_sched_t plain = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 64, false, true);
+        CHECK(ggml_backend_sched_graph_state_new(plain, 64) == nullptr);
+
+        const float scales[] = { 0.5f, 0.25f };
+        std::vector<float> refs[2];
+        for (int k = 0; k < 2; k++) {
+            test_graph g = build_graph(w, scales[k]);
+            ggml_backend_sched_set_tensor_backend(plain, g.h, cpu);
+            CHECK(compute(plain, g, refs[k]));
+            ggml_backend_sched_reset(plain);
+            ggml_free(g.ctx);
+        }
+        CHECK(refs[0] == ref);
+        CHECK(refs[1] != ref);
+        ggml_backend_sched_free(plain);
+
+        CHECK(ggml_backend_sched_set_driver(sched, &calls));
+        for (auto & [buft, bufs] : c.buffers) {
+            CHECK(ggml_backend_sched_set_compute_buffers(sched, buft, bufs.data(), (int) bufs.size()));
+        }
+        c.mode     = ALLOC_PACKED;
+        c.splits   = SPLITS_DERIVED;
+        c.n_allocs = 0;
+
+        // small enough that the first graph grows it
+        ggml_backend_sched_graph_state_t other = ggml_backend_sched_graph_state_new(sched, 4);
+        CHECK(other != nullptr);
+        const size_t empty_size = ggml_backend_sched_graph_state_size(sched, other);
+
+        test_graph kept[2] = { build_graph(w, scales[0]), build_graph(w, scales[1]) };
+        int n_splits[2] = {};
+        for (int round = 0; round < 3; round++) {
+            for (int k = 0; k < 2; k++) {
+                test_graph & g = kept[k];
+                std::vector<float> out;
+                if (round == 0) {
+                    CHECK(!ggml_backend_sched_can_reuse(sched));
+                    CHECK(compute(sched, g, out));
+                    n_splits[k] = ggml_backend_sched_get_n_splits(sched);
+                } else {
+                    CHECK(ggml_backend_sched_can_reuse(sched));
+                    CHECK(ggml_backend_sched_prepare_graph(sched, g.graph));
+                    ggml_backend_tensor_set(g.a, as.data(), 0, sizeof(float)*as.size());
+                    CHECK(ggml_backend_sched_graph_compute(sched, g.graph) == GGML_STATUS_SUCCESS);
+                    out.resize(N_M*N_T);
+                    ggml_backend_tensor_get(g.out, out.data(), 0, sizeof(float)*out.size());
+                }
+                CHECK(out == refs[k]);
+                CHECK(ggml_backend_sched_get_n_splits(sched) == n_splits[k]);
+                CHECK(ggml_backend_sched_get_tensor_backend(sched, g.h) == cpu);
+                CHECK(ggml_backend_sched_swap_graph_state(sched, other));
+            }
+        }
+        CHECK(c.n_allocs == 2);
+        CHECK(kept[0].out->data == kept[1].out->data);
+        CHECK(ggml_backend_sched_graph_state_size(sched, other) > empty_size);
+        printf("  a kept graph: %zu bytes empty, %zu bytes held\n", empty_size, ggml_backend_sched_graph_state_size(sched, other));
+
+        // dropping one graph leaves the other
+        ggml_backend_sched_reset(sched);
+        CHECK(!ggml_backend_sched_can_reuse(sched));
+        CHECK(ggml_backend_sched_swap_graph_state(sched, other));
+        CHECK(ggml_backend_sched_can_reuse(sched));
+
+        ggml_backend_sched_reset(sched);
+        ggml_backend_sched_graph_state_free(other);
+        for (test_graph & g : kept) {
+            ggml_free(g.ctx);
         }
         ggml_free(c.ctx_copies);
         c.ctx_copies = ggml_init(cparams);
