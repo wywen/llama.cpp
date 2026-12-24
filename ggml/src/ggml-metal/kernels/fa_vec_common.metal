@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_indexed_bias [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -62,6 +63,8 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * idx,
         device const int32_t * active,
         constant int32_t     & active_index,
+        device const float   * bias_table,
+        device const int     * bias_indices,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -296,19 +299,19 @@ kernel void kernel_flash_attn_ext_vec(
                             sm[qq*C + tiisg] = -MAXHALF;
                         }
                     }
-                } else if (FC_flash_attn_ext_vec_has_rows) {
-                    // the mask is compact: column ic maps to cache row spidx[tiisg]
-                    FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                        if ((iq1*Q + qq) < args.ne01) {
-                            sm[qq*C + tiisg] = pm[qq][ic + tiisg];
-                        } else {
-                            sm[qq*C + tiisg] = -MAXHALF;
-                        }
-                    }
                 } else {
+                    // with rows the mask is compact: column ic maps to cache row spidx[tiisg]
+                    // the bias indices are per mask column, and the pad buffer (ic == 0) holds none
+                    const int k_idx = ic0*C + tiisg;
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                        if ((iq1*Q + qq) < args.ne01) {
-                            sm[qq*C + tiisg] = pm[qq][ic + tiisg];
+                        const int q_row = iq1*Q + qq;
+                        if (q_row < args.ne01) {
+                            half m = pm[qq][ic + tiisg];
+                            if (FC_flash_attn_ext_vec_has_indexed_bias && k_idx < args.ne11) {
+                                const int64_t flat_q = (int64_t) iq3*args.ne01 + q_row;
+                                m = fa_add_indexed_bias(m, bias_table, bias_indices, flat_q, iq2, k_idx, args.bias_n_bins, args.bias_n_keys, args.bias_query_stride);
+                            }
+                            sm[qq*C + tiisg] = m;
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
                         }
