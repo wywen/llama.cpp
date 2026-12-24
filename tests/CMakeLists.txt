@@ -365,6 +365,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     set_tests_properties(test-layer-name-base PROPERTIES FIXTURES_REQUIRED generate-models)
 
+    # Test that a fixed output graph runs the same nodes whichever tokens output, using the generated dummy models
+    llama_build(test-fixed-output-graph.cpp)
+    llama_test(
+        test-fixed-output-graph
+        LABEL main
+        ARGS --models "${MODEL_DIR}"
+    )
+    set_tests_properties(test-fixed-output-graph PROPERTIES FIXTURES_REQUIRED generate-models)
+
     llama_build(test-swa-ring-placement.cpp)
     llama_test(
         test-swa-ring-placement

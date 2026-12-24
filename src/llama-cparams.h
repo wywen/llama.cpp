@@ -45,6 +45,8 @@ struct llama_cparams : llama_memory_cparams {
 
     int32_t  nextn_layer_offset = 0;
 
+    bool fixed_output_graph = false; // see llama_context_params::fixed_output_graph
+
     uint32_t graph_variant = 0; // the caller's value that the graph is built for, see llama_set_graph_variant
 
     float rope_freq_base;

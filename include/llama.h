@@ -559,6 +559,11 @@ extern "C" {
         // cb_memory_buft receives, and its graph nodes (l_out-<il>), so that a draft model with layers of its own can
         // number them past its target's in one namespace; 0 = the model's own numbers [EXPERIMENTAL]
         uint32_t layer_name_base;
+
+        // DeepSeek V4.1 only: build the same nodes whichever tokens of a ubatch output, so that a caller that plans a
+        // context's graphs ahead has planned every one it runs. Its graph otherwise drops the rows, and with no output
+        // the layers, that no output token depends on. No other model reads this [EXPERIMENTAL]
+        bool fixed_output_graph;
     };
 
     struct llama_model_tensor_override {

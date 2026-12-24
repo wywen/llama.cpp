@@ -973,7 +973,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
     }
 
-    bool prune_enabled = !cparams.embeddings
+    bool prune_enabled = !cparams.embeddings && !cparams.fixed_output_graph
             && (hparams.dsv41_cand_src <= prune_layer_id)
             && (prune_layer_id >= 0 && prune_layer_id + 1 < n_layer);
 
@@ -993,7 +993,8 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     const bool need_raw_mask = can_prune && n_slice_rows > 0 &&
             (n_slice_rows < n_slice_tokens || has_pruned_prefix(ubatch, inp_dsv4->mctx, keep_window));
 
-    ggml_tensor * inp_out_ids = (n_slice_rows == n_slice_tokens && n_outputs > 0) ? build_inp_out_ids() : nullptr;
+    const bool build_output = n_outputs > 0 || cparams.fixed_output_graph;
+    ggml_tensor * inp_out_ids = (n_slice_rows == n_slice_tokens && build_output) ? build_inp_out_ids() : nullptr;
 
     auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx, prune_enabled, n_slice_rows, n_outputs > 0);
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
@@ -1227,7 +1228,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * out_ids = inp41_ptr->inp_prune_keep ? inp41_ptr->inp_prune_keep : inp_out_ids;
 
-    if (n_outputs > 0) {
+    if (build_output) {
         if (out_ids) {
             inpL     = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_rows), out_ids), n_embd, hc, out_ids->ne[0]);
             pre_prev = ggml_get_rows(ctx0, pre_prev, out_ids);
