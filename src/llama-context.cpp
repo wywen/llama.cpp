@@ -2289,7 +2289,8 @@ bool llama_context::set_graph_slot(uint32_t slot) {
     auto & next = graph_slots[slot];
     if (!next.state) {
         const int64_t max_nodes = gf_res_reserve->get_max_nodes();
-        next.state.reset(ggml_backend_sched_graph_state_new(sched.get(), max_nodes));
+        // the graph sizes its own state: max_nodes is that of the largest one the context builds
+        next.state.reset(ggml_backend_sched_graph_state_new(sched.get(), 0));
         if (!next.state) {
             return false;
         }

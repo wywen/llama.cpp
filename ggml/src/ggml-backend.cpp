@@ -2849,6 +2849,13 @@ static void ggml_backend_sched_fit_graph(ggml_backend_sched_t sched, const struc
     ggml_backend_sched_graph_state_set_size(sched, sched->n_backends, sched->n_copies, 2*n);
 }
 
+// a caller assigns tensors of a graph it still builds, whose size the tables do not know yet
+static void ggml_backend_sched_fit_tensor(ggml_backend_sched_t sched, const struct ggml_tensor * tensor) {
+    if (ggml_hash_find(&sched->hash_set, tensor) == GGML_HASHSET_FULL) {
+        ggml_backend_sched_graph_state_set_size(sched, sched->n_backends, sched->n_copies, 2*sched->hash_set.size);
+    }
+}
+
 ggml_backend_sched_t ggml_backend_sched_new(
         ggml_backend_t * backends,
         ggml_backend_buffer_type_t * bufts,
@@ -3371,7 +3378,10 @@ void ggml_backend_sched_set_tensor_copy(ggml_backend_sched_t sched, struct ggml_
     GGML_ASSERT(ggml_are_same_layout(tensor, copy));
     const int backend_index = ggml_backend_sched_backend_id(sched, backend);
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
-    sched->hv_named_copies[hash_id(tensor) * sched->n_backends + backend_index] = copy;
+    ggml_backend_sched_fit_tensor(sched, tensor);
+    // not in the index expression: growing replaces the table
+    const size_t id = hash_id(tensor);
+    sched->hv_named_copies[id * sched->n_backends + backend_index] = copy;
     sched->is_reset = false;
 }
 
@@ -3561,6 +3571,7 @@ void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct gg
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    ggml_backend_sched_fit_tensor(sched, node);
     tensor_backend_id(node) = backend_index;
     SET_CAUSE(node, "usr");
     sched->is_reset = false;

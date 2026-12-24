@@ -453,7 +453,7 @@ extern "C" {
     // compute buffers or the driver change; the graph and its tensors must outlive the state that holds them
     typedef struct ggml_backend_sched_graph_state * ggml_backend_sched_graph_state_t;
 
-    // An empty state for graphs of up to `graph_size` nodes and leafs, NULL without a driver that allocates
+    // An empty state with room for `graph_size` nodes and leafs, grown for a larger graph; NULL without a driver that allocates
     GGML_API ggml_backend_sched_graph_state_t ggml_backend_sched_graph_state_new (ggml_backend_sched_t sched, size_t graph_size);
     // Synchronize the scheduler first if it computed the graph of `state`
     GGML_API void                             ggml_backend_sched_graph_state_free(ggml_backend_sched_graph_state_t state);
