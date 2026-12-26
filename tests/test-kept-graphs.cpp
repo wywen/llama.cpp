@@ -165,6 +165,7 @@ int check_model(const std::string & path) {
         const int size = i % 2;
         if (i == EXPIRE_AT) {
             // a reserve moves nothing here, and still no graph allocated before it may be reused
+            llama_set_embeddings_layer_inp(slots.get(), 0, false);
             check(llama_sched_reserve_now(slots.get()), "the reserve failed", i);
             check(llama_kept_graph_size(slots.get(), kept) == 0, "an expired kept graph holds memory", i);
         }
