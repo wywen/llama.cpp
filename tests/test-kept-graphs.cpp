@@ -8,6 +8,7 @@
 
 #include "llama.h"
 #include "llama-cpp.h"
+#include "../src/llama-ext.h"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
