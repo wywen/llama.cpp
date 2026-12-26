@@ -1,9 +1,10 @@
-// Checks that a context keeps a graph per slot (llama_set_graph_slot).
+// Checks that a context swaps graphs with ones its caller keeps (llama_kept_graph_swap).
 //
-// For generated models, a context whose driver allocates decodes batches of two sizes, each size in its own slot, and
-// an ordinary context decodes the same batches. The logits must be equal bit for bit, though the graphs of both slots
-// use the same memory, and a slot whose graph fits the batch must reuse it although the other slot computed since.
-// Dropping the slots builds each graph again. A context whose driver does not allocate has only its first slot.
+// For generated models, a context whose driver allocates decodes batches of two sizes, the caller swapping in the
+// graph it keeps for each size, and an ordinary context decodes the same batches. The logits must be equal bit for
+// bit, though both graphs use the same memory, and a graph that fits the batch must be reused although the other
+// computed since. A reserve empties the kept graph: each is built again. A context whose driver does not allocate
+// keeps no graph.
 
 #include "llama.h"
 #include "llama-cpp.h"
@@ -144,45 +145,58 @@ int check_model(const std::string & path) {
         }
     };
 
-    check(llama_set_graph_slot(plain.get(), 0), "the first slot is refused", -1);
-    check(!llama_set_graph_slot(plain.get(), 1), "a slot without a driver that allocates", -1);
+    check(llama_kept_graph_new(plain.get()) == nullptr, "a kept graph without a driver that allocates", -1);
+
+    // the graph of the size the context does not hold: the context starts with that of size 0
+    llama_kept_graph * kept = llama_kept_graph_new(slots.get());
+    check(kept != nullptr, "no kept graph", -1);
+    if (kept == nullptr) {
+        return n_fail;
+    }
+    int held = 0;
 
     const int32_t n_vocab    = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     const int32_t n_tokens[] = { 1, 5 };
     int32_t       next       = 1;
 
     constexpr int N_DECODES = 12;
-    constexpr int DROP_AT   = 6;
+    constexpr int EXPIRE_AT = 6;
     for (int i = 0; i < N_DECODES; ++i) {
-        const int slot = i % 2;
-        if (i == DROP_AT) {
-            llama_drop_graph_slots(slots.get());
-            check(llama_graph_slot_size(slots.get(), 0) == 0, "a dropped slot holds memory", i);
+        const int size = i % 2;
+        if (i == EXPIRE_AT) {
+            // a reserve moves nothing here, and still no graph allocated before it may be reused
+            check(llama_sched_reserve_now(slots.get()), "the reserve failed", i);
+            check(llama_kept_graph_size(slots.get(), kept) == 0, "an expired kept graph holds memory", i);
         }
 
-        std::vector<llama_token> tokens(n_tokens[slot]);
+        std::vector<llama_token> tokens(n_tokens[size]);
         for (llama_token & token : tokens) {
             token = (next = (next*31 + 7) % n_vocab);
         }
 
-        check(llama_set_graph_slot(slots.get(), slot), "the slot is refused", i);
+        if (size != held) {
+            check(llama_kept_graph_swap(slots.get(), kept), "the swap is refused", i);
+            held = size;
+        }
         const size_t before = mem.n_allocs;
         const bool   ok     = llama_decode(plain.get(), llama_batch_get_one(tokens.data(), (int32_t) tokens.size())) == 0 &&
                               llama_decode(slots.get(), llama_batch_get_one(tokens.data(), (int32_t) tokens.size())) == 0;
         check(ok, "failed", i);
         if (!ok) {
+            llama_kept_graph_free(slots.get(), kept);
             return n_fail;
         }
 
-        const bool first = i % DROP_AT < 2;
+        const bool first = i % EXPIRE_AT < 2;
         check(mem.n_allocs - before == (first ? 1u : 0u), first ? "the graph was not built" : "the kept graph was built again", i);
         check(memcmp(llama_get_logits_ith(plain.get(), -1), llama_get_logits_ith(slots.get(), -1), n_vocab*sizeof(float)) == 0,
                 "the logits differ", i);
     }
 
-    check(llama_graph_slot_size(slots.get(), 2) == 0, "an unused slot holds memory", N_DECODES);
-    printf("  %-24s %zu graphs allocated in %d decodes, slots of %zu and %zu bytes  %s\n", name.c_str(), mem.n_allocs, N_DECODES,
-            llama_graph_slot_size(slots.get(), 0), llama_graph_slot_size(slots.get(), 1), n_fail == 0 ? "OK" : "FAIL");
+    check(llama_kept_graph_size(slots.get(), kept) > 0, "a kept graph holds no memory", N_DECODES);
+    printf("  %-24s %zu graphs allocated in %d decodes, graphs of %zu and %zu bytes  %s\n", name.c_str(), mem.n_allocs, N_DECODES,
+            llama_kept_graph_size(slots.get(), nullptr), llama_kept_graph_size(slots.get(), kept), n_fail == 0 ? "OK" : "FAIL");
+    llama_kept_graph_free(slots.get(), kept);
     return n_fail;
 }
 

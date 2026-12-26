@@ -165,10 +165,11 @@ struct llama_context {
     // the caller's value that the following graphs are built for, see llama_set_graph_variant
     void set_graph_variant(uint32_t variant);
 
-    // see llama_set_graph_slot
-    bool   set_graph_slot(uint32_t slot);
-    void   drop_graph_slots();
-    size_t graph_slot_size(uint32_t slot) const;
+    // see llama_kept_graph_new
+    llama_kept_graph * kept_graph_new();
+    void               kept_graph_free(llama_kept_graph * kept);
+    bool               kept_graph_swap(llama_kept_graph * kept);
+    size_t             kept_graph_size(const llama_kept_graph * kept) const;
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -349,8 +350,10 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
-    // frees the graphs of the slots that are not in use, once the backends are done with them
-    void free_kept_graphs();
+    // the graphs callers keep are of no use any more: each is emptied when it is next swapped in
+    void expire_kept_graphs();
+    // resets the graphs the context ran last, so that the next decode builds one
+    void reset_prev_graphs();
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -551,15 +554,8 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // the graphs of a slot that is not in use
-    struct graph_slot {
-        std::array<llm_graph_result_ptr, 2> res;
-        llm_graph_result * res_active = nullptr;
-        ggml_backend_sched_graph_state_ptr state; // NULL for the slot in use and for one that holds no graph
-    };
-
-    std::vector<graph_slot> graph_slots;
-    uint32_t                graph_slot_cur = 0; // its graphs are gf_res_prev and the ones the scheduler holds
+    // bumped whenever kept graphs expire; a kept graph of another generation holds nothing to reuse
+    uint64_t kept_graph_generation = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

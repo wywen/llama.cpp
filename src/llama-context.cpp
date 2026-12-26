@@ -1262,7 +1262,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    free_kept_graphs();
+    expire_kept_graphs();
     gf_res_prev_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -1573,7 +1573,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
-        drop_graph_slots();
+        reset_prev_graphs();
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2273,77 +2273,95 @@ void llama_context::set_graph_variant(uint32_t variant) {
     cparams.graph_variant = variant;
 }
 
-bool llama_context::set_graph_slot(uint32_t slot) {
-    if (slot == graph_slot_cur) {
-        return true;
-    }
+// see llama_kept_graph_new
+struct llama_kept_graph {
+    std::array<llm_graph_result_ptr, 2> res;
+    llm_graph_result * res_active = nullptr;
+    ggml_backend_sched_graph_state_ptr state;
+    uint64_t generation = 0;
+};
+
+llama_kept_graph * llama_context::kept_graph_new() {
     if (!sched) {
+        return nullptr;
+    }
+    auto kept = std::make_unique<llama_kept_graph>();
+    // the graph sizes its own state
+    kept->state.reset(ggml_backend_sched_graph_state_new(sched.get(), 0));
+    if (!kept->state) {
+        return nullptr;
+    }
+    const int64_t max_nodes = gf_res_reserve->get_max_nodes();
+    for (auto & res : kept->res) {
+        res = std::make_unique<llm_graph_result>(max_nodes);
+    }
+    kept->generation = kept_graph_generation;
+    return kept.release();
+}
+
+void llama_context::kept_graph_free(llama_kept_graph * kept) {
+    if (kept == nullptr) {
+        return;
+    }
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    delete kept;
+}
+
+bool llama_context::kept_graph_swap(llama_kept_graph * kept) {
+    if (!sched || kept == nullptr) {
         return false;
     }
 
-    if (graph_slots.size() <= std::max(slot, graph_slot_cur)) {
-        graph_slots.resize(std::max(slot, graph_slot_cur) + 1);
-    }
-
-    auto & prev = graph_slots[graph_slot_cur];
-    auto & next = graph_slots[slot];
-    if (!next.state) {
-        const int64_t max_nodes = gf_res_reserve->get_max_nodes();
-        // the graph sizes its own state: max_nodes is that of the largest one the context builds
-        next.state.reset(ggml_backend_sched_graph_state_new(sched.get(), 0));
-        if (!next.state) {
+    if (kept->generation != kept_graph_generation) {
+        // its graph was allocated before a reserve or a memory update: hold an empty one instead
+        ggml_backend_sched_synchronize(sched.get());
+        ggml_backend_sched_graph_state_ptr state(ggml_backend_sched_graph_state_new(sched.get(), 0));
+        if (!state) {
             return false;
         }
-        for (auto & res : next.res) {
+        const int64_t max_nodes = gf_res_reserve->get_max_nodes();
+        kept->state = std::move(state);
+        for (auto & res : kept->res) {
             res = std::make_unique<llm_graph_result>(max_nodes);
         }
-        next.res_active = nullptr;
+        kept->res_active = nullptr;
+        kept->generation = kept_graph_generation;
     }
 
-    if (!ggml_backend_sched_swap_graph_state(sched.get(), next.state.get())) {
+    if (!ggml_backend_sched_swap_graph_state(sched.get(), kept->state.get())) {
         return false;
     }
-    prev.state      = std::move(next.state);
-    prev.res        = std::move(gf_res_prev);
-    prev.res_active = gf_res_prev_active;
-
-    gf_res_prev        = std::move(next.res);
-    gf_res_prev_active = next.res_active;
-    next.res_active    = nullptr;
-
-    graph_slot_cur = slot;
+    std::swap(gf_res_prev, kept->res);
+    std::swap(gf_res_prev_active, kept->res_active);
 
     return true;
 }
 
-void llama_context::free_kept_graphs() {
-    if (graph_slots.empty()) {
-        return;
+size_t llama_context::kept_graph_size(const llama_kept_graph * kept) const {
+    if (!sched || (kept != nullptr && kept->generation != kept_graph_generation)) {
+        return 0;
     }
-    ggml_backend_sched_synchronize(sched.get());
-    graph_slots.clear();
+
+    size_t size = ggml_backend_sched_graph_state_size(sched.get(), kept != nullptr ? kept->state.get() : nullptr);
+    for (const auto & res : kept != nullptr ? kept->res : gf_res_prev) {
+        size += ggml_used_mem(res->get_ctx());
+    }
+    return size;
 }
 
-void llama_context::drop_graph_slots() {
-    free_kept_graphs();
+void llama_context::expire_kept_graphs() {
+    ++kept_graph_generation;
+}
+
+void llama_context::reset_prev_graphs() {
+    expire_kept_graphs();
 
     for (auto & res : gf_res_prev) {
         res->reset();
     }
     gf_res_prev_active = nullptr;
-}
-
-size_t llama_context::graph_slot_size(uint32_t slot) const {
-    const bool in_use = slot == graph_slot_cur;
-    if (!sched || (!in_use && (slot >= graph_slots.size() || !graph_slots[slot].state))) {
-        return 0;
-    }
-
-    size_t size = ggml_backend_sched_graph_state_size(sched.get(), in_use ? nullptr : graph_slots[slot].state.get());
-    for (const auto & res : in_use ? gf_res_prev : graph_slots[slot].res) {
-        size += ggml_used_mem(res->get_ctx());
-    }
-    return size;
 }
 
 void llama_context::set_causal_attn(bool value) {
@@ -3755,7 +3773,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    drop_graph_slots();
+    reset_prev_graphs();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -5176,7 +5194,7 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            free_kept_graphs();
+            expire_kept_graphs();
             gf_res_prev_active = nullptr;
             res->reset();
 
@@ -5550,16 +5568,20 @@ void llama_set_graph_variant(llama_context * ctx, uint32_t variant) {
     ctx->set_graph_variant(variant);
 }
 
-bool llama_set_graph_slot(llama_context * ctx, uint32_t slot) {
-    return ctx->set_graph_slot(slot);
+llama_kept_graph * llama_kept_graph_new(llama_context * ctx) {
+    return ctx->kept_graph_new();
 }
 
-void llama_drop_graph_slots(llama_context * ctx) {
-    ctx->drop_graph_slots();
+void llama_kept_graph_free(llama_context * ctx, llama_kept_graph * kept) {
+    ctx->kept_graph_free(kept);
 }
 
-size_t llama_graph_slot_size(llama_context * ctx, uint32_t slot) {
-    return ctx->graph_slot_size(slot);
+bool llama_kept_graph_swap(llama_context * ctx, llama_kept_graph * kept) {
+    return ctx->kept_graph_swap(kept);
+}
+
+size_t llama_kept_graph_size(llama_context * ctx, const llama_kept_graph * kept) {
+    return ctx->kept_graph_size(kept);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
