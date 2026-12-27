@@ -56,6 +56,7 @@ struct ggml_metal_op {
         this->debug_graph     = debug_graph;
         this->gf              = gf;
 
+        this->outer_binds_nothing   = ggml_metal_op_binds_nothing;
         ggml_metal_op_binds_nothing = binds_nothing;
 
         idxs.reserve(gf->n_nodes);
@@ -71,7 +72,7 @@ struct ggml_metal_op {
     }
 
     ~ggml_metal_op() {
-        ggml_metal_op_binds_nothing = false;
+        ggml_metal_op_binds_nothing = outer_binds_nothing;
 
         ggml_metal_encoder_end_encoding(this->enc);
         ggml_metal_encoder_free(this->enc);
@@ -187,6 +188,8 @@ struct ggml_metal_op {
     // made without a command buffer: the kernels' pipelines are looked up, compiling those not yet compiled, and
     // nothing is encoded, bound or counted
     bool binds_nothing;
+    // the flag of the walk whose pipeline visitor made this context, to put back
+    bool outer_binds_nothing;
 
     // when binding nothing: the fusion can_fuse returns for the node at dry_idx (nullptr: none), and its node count
     int                       dry_idx    = -1;
@@ -1622,7 +1625,8 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
 
     // a walk that binds nothing reads offset 0, and the dst may be placed where the vector fill cannot store
     if (ctx->binds_nothing && vec) {
-        ggml_metal_library_get_pipeline_top_k_mask(lib, op, true, false, false, false, false);
+        ggml_metal_encoder_set_pipeline(ctx->enc,
+                ggml_metal_library_get_pipeline_top_k_mask(lib, op, true, false, false, false, false));
     }
 
     ggml_metal_kargs_top_k_mask args = {

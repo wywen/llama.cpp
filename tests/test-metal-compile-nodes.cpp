@@ -242,6 +242,26 @@ static void test_visit(fixture & f) {
     check(ggml_backend_metal_visit_pipelines(f.backend, bare.gf, 0, bare.n_nodes(), collect, &again) == GGML_STATUS_SUCCESS &&
             f.n_pipelines() == compiled && again == first, sc, "a second visit compiles nothing and sees the same pipelines");
 
+    // a visitor may walk and compute graphs itself: the walk around it goes on over tensors without memory
+    struct nested {
+        fixture &           f;
+        const built_graph & bare;
+        const built_graph & real;
+        size_t              n  = 0;
+        bool                ok = true;
+    };
+    const built_graph real(graph_kind::f32_wide, f.backend, true);
+    nested state{ f, bare, real };
+    const auto walk = [](void *, void * user_data) {
+        nested & s = *static_cast<nested *>(user_data);
+        if (s.n++ == 0) {
+            s.ok = ggml_backend_metal_compile_nodes(s.f.backend, s.bare.gf, 0, s.bare.n_nodes()) == GGML_STATUS_SUCCESS &&
+                    ggml_backend_graph_compute(s.f.backend, s.real.gf) == GGML_STATUS_SUCCESS;
+        }
+    };
+    check(ggml_backend_metal_visit_pipelines(f.backend, bare.gf, 0, bare.n_nodes(), walk, &state) == GGML_STATUS_SUCCESS &&
+            state.ok && state.n == first.size(), sc, "a visitor that compiles and computes graphs leaves the walk whole");
+
     std::vector<void *> none;
     check(ggml_backend_metal_visit_pipelines(f.backend, bare.gf, 0, 0, collect, &none) == GGML_STATUS_SUCCESS && none.empty(),
             sc, "an empty range visits nothing");

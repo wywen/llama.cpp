@@ -209,7 +209,7 @@ GGML_BACKEND_API enum ggml_status ggml_backend_metal_compile_nodes(
 typedef void (*ggml_backend_metal_pipeline_visit_t)(void * pipeline, void * user_data);
 
 // ggml_backend_metal_compile_nodes, calling `visit` on the calling thread with the pipeline of each kernel of the walk,
-// in the walk's order and once per kernel: a pipeline that several kernels set, or that was compiled before, is visited
+// in the walk's order and once per kernel, those of a fusion and of its nodes alone both: a pipeline that several kernels set, or that was compiled before, is visited
 // for each. `visit` may commit work of its own to the device's queue.
 GGML_BACKEND_API enum ggml_status ggml_backend_metal_visit_pipelines(
         ggml_backend_t backend, struct ggml_cgraph * graph, int i0, int i1,
