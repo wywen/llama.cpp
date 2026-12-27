@@ -1635,7 +1635,17 @@ public:
                         const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
-    void set_input(const llama_ubatch * ubatch) override;
+    void set_input(const llama_ubatch * ubatch) override {
+        write_rows(ubatch, nullptr);
+    }
+
+    void set_tokens(const llama_ubatch * ubatch, const llama_memory_i * memory) override {
+        GGML_ASSERT(memory != nullptr);
+        write_rows(ubatch, memory);
+    }
+
+    // memory: read the cells through it, since the memory context is gone once its batch is decoded
+    void write_rows(const llama_ubatch * ubatch, const llama_memory_i * memory);
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
@@ -1653,7 +1663,7 @@ public:
     std::vector<llama_token> prev;
 };
 
-void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+void llm_graph_input_qwen4exp_ple::write_rows(const llama_ubatch * ubatch, const llama_memory_i * memory) {
     const auto & hparams = model.hparams;
 
     // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row for ggml_get_rows
@@ -1679,7 +1689,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(ubatch->n_seq_id[i] == 1 && "PLE n-gram embeddings do not support tokens shared by multiple sequences");
     }
 
-    if (mctx) {
+    if (memory) {
+        static_cast<const llama_memory_hybrid_idx *>(memory)->get_mem_attn()->get_prev_tokens(*ubatch, n_prev, prev);
+    } else if (mctx) {
         // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
         mctx->get_prev_tokens(*ubatch, n_prev, prev);
     } else {
