@@ -166,6 +166,11 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // record tok as the token at position pos of seq_id, in place of the one its batch was decoded with
+    // false if the memory keeps a record of tokens it cannot correct, or holds no cell there
+    // see llama_state_late_tokens()
+    virtual bool seq_tok_set(llama_seq_id /*seq_id*/, llama_pos /*pos*/, llama_token /*tok*/) { return false; }
+
     // see llama_memory_seq_swa_placement; all zero for a memory without a sliding-window cache
     virtual llama_memory_swa_placement swa_placement(llama_seq_id /*seq_id*/) const { return {}; }
 

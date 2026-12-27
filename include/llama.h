@@ -1254,6 +1254,8 @@ extern "C" {
     // Add an input token to the batch, with a specified token ID or token embedding
     LLAMA_API int32_t llama_batch_ext_add_token(struct llama_batch_ext * batch, llama_seq_id seq_id, llama_token id);
     LLAMA_API int32_t llama_batch_ext_add_embd (struct llama_batch_ext * batch, llama_seq_id seq_id, struct llama_embd embd);
+    // Add an input token whose id is not known yet, see llama_state_late_tokens()
+    LLAMA_API int32_t llama_batch_ext_add_late (struct llama_batch_ext * batch, llama_seq_id seq_id);
 
     // Add the token at index idx in the batch to another sequence id. The position will stays the same.
     // Note: this should be called before other _set() functions
@@ -1366,6 +1368,27 @@ extern "C" {
     LLAMA_API bool                      llama_kept_graph_swap(struct llama_context * ctx, struct llama_kept_graph * kept);
     // The host memory of the graph `kept` holds in bytes; NULL is the graph the context ran last
     LLAMA_API size_t                    llama_kept_graph_size(struct llama_context * ctx, const struct llama_kept_graph * kept);
+
+    // Late tokens. A batch entry added with llama_batch_ext_add_late holds a token whose id is not known yet.
+    // A decode of a batch with such entries enters its graph and no more: it takes the batch's cells and builds or
+    // reuses the graph, queues no output copy and records none of the events other contexts wait on. It needs a
+    // driver that holds the graph it is handed. The caller then
+    //   1. states the late tokens (llama_state_late_tokens), which puts their ids into the memory's record of
+    //      tokens and into the graph's inputs made from them,
+    //   2. has the driver run the graph,
+    //   3. finishes the decode (llama_finish_decode), which queues the outputs and records the events.
+    // The decode returns -1, entering nothing, for a batch with late tokens that is more than one ubatch or holds
+    // embeddings, and for a context that takes none (llama_takes_late_tokens)
+
+    // Whether the context's architecture is one whose graphs take late tokens
+    LLAMA_API bool llama_takes_late_tokens(const struct llama_context * ctx);
+    // States the late tokens of the batch the context decoded last: one id per late entry, in the batch's order.
+    // Returns false, changing nothing, if that batch had no late token or its decode is finished, the count
+    // differs, a kept graph was swapped in since, or the memory records tokens it cannot correct
+    LLAMA_API bool llama_state_late_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
+    // Returns false, changing nothing, if the context decoded no batch with late tokens last, their ids are not
+    // stated, or a kept graph was swapped in since
+    LLAMA_API bool llama_finish_decode(struct llama_context * ctx);
 
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);

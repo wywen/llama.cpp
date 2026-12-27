@@ -973,6 +973,24 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     return cells.seq_pos_max(seq_id);
 }
 
+bool llama_kv_cache::seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return other->seq_tok_set(seq_id, pos, tok);
+    }
+
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    if (!has_cell_ext()) {
+        // no token is recorded
+        return true;
+    }
+
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    return cells.seq_pos_tok_set(seq_id, pos, tok) > 0;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
 

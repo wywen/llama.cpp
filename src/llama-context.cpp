@@ -2387,6 +2387,53 @@ void llama_context::expire_kept_graphs() {
     ++kept_graph_generation;
 }
 
+bool llama_context::takes_late_tokens() const {
+    // an architecture's graph may make inputs of its own from the token ids: only those whose inputs all
+    // implement set_tokens() have their tokens stated late
+    switch (model.arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN4EXP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool llama_context::restate_tokens(const llama_token * tokens, int32_t n_tokens) {
+    // a graph swapped in since did not run the batch
+    if (decoded_res == nullptr || decoded_res != gf_res_prev_active || !memory) {
+        return false;
+    }
+
+    if (!takes_late_tokens()) {
+        return false;
+    }
+
+    llama_ubatch & ubatch = decoded_ubatch;
+
+    if (tokens == nullptr || ubatch.token == nullptr || ubatch.is_mixed() || n_tokens < 0 || (uint32_t) n_tokens != ubatch.n_tokens) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+            // a memory that cannot correct its record refuses the first token, so nothing has changed
+            if (!memory->seq_tok_set(ubatch.seq_id[i][s], ubatch.pos[i], tokens[i])) {
+                return false;
+            }
+        }
+    }
+
+    // the ubatch's own ids may be the caller's
+    decoded_tokens.assign(tokens, tokens + n_tokens);
+    ubatch.token = decoded_tokens.data();
+
+    decoded_res->set_tokens(&ubatch, memory.get());
+
+    return true;
+}
+
 void llama_context::reset_prev_graphs() {
     expire_kept_graphs();
 
@@ -2889,6 +2936,222 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+void llama_context::queue_ubatch_outputs(const decode_outputs & out, const llama_ubatch & ubatch) {
+    const auto & hparams = model.hparams;
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    const auto * res            = out.res;
+    const int64_t n_outputs_prev = out.n_outputs_prev;
+    const int64_t n_tokens_prev  = out.n_tokens_prev;
+    const uint32_t n_outputs_all = out.n_outputs_all;
+    const bool write_h_nextn     = out.write_h_nextn;
+    const bool has_samplers      = out.has_samplers;
+
+    auto * t_logits  = res->get_logits();
+    auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+    auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+
+    if (t_embd && res->get_embd_pooled()) {
+        t_embd = res->get_embd_pooled();
+    }
+
+    auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+
+    // extract logits
+    if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+        GGML_ASSERT(backend_res != nullptr);
+        GGML_ASSERT(logits.data != nullptr);
+
+        float * logits_out = logits.data + n_outputs_prev*n_vocab;
+
+        if (n_outputs) {
+            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+            GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+            ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+        }
+    }
+
+    // extract embeddings
+    if (embd.data && t_embd_span) {
+        output_embd_spans(ubatch, t_embd_span);
+    } else if (embd.data && t_embd && n_outputs > 0) {
+        ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+        GGML_ASSERT(backend_embd != nullptr);
+
+        switch (cparams.pooling_type) {
+            case LLAMA_POOLING_TYPE_NONE:
+                {
+                    // extract token embeddings
+                    GGML_ASSERT(embd.data != nullptr);
+                    const uint32_t n_embd_out = hparams.n_embd_out();
+                    float * embd_out = embd.data + n_outputs_prev*n_embd_out;
+
+                    if (n_outputs) {
+                        GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                        GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                    }
+                } break;
+            case LLAMA_POOLING_TYPE_MEAN:
+            case LLAMA_POOLING_TYPE_CLS:
+            case LLAMA_POOLING_TYPE_LAST:
+                {
+                    // extract sequence embeddings (cleared before processing each batch)
+                    auto & embd_seq_out = embd_seq;
+
+                    // use n_embd_out (not n_embd_inp) - the pooled embedding has the model's
+                    // output dimension, which differs from input dimension for deepstack models (e.g. qwen3vl)
+                    const uint32_t n_embd_out = hparams.n_embd_out();
+
+                    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                        const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
+                        const int32_t      seq_idx = ubatch.seq_idx[seq_id];
+
+                        embd_seq_out[seq_id].resize(n_embd_out);
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_embd_out*seq_idx)*sizeof(float), n_embd_out*sizeof(float));
+                    }
+                } break;
+            case LLAMA_POOLING_TYPE_RANK:
+                {
+                    // extract the rerank score - n_cls_out floats per sequence
+                    auto & embd_seq_out = embd_seq;
+
+                    const uint32_t n_cls_out = hparams.n_cls_out;
+
+                    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                        const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
+                        const int32_t      seq_idx = ubatch.seq_idx[seq_id];
+
+                        embd_seq_out[seq_id].resize(n_cls_out);
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_cls_out*seq_idx)*sizeof(float), n_cls_out*sizeof(float));
+                    }
+                } break;
+            case LLAMA_POOLING_TYPE_UNSPECIFIED:
+                {
+                    GGML_ABORT("unknown pooling type");
+                }
+        }
+    }
+
+    // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+    bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+
+    // extract nextn embeddings before
+    // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
+    {
+        const bool masked    = cparams.embeddings_nextn_masked;
+        const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
+        const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
+
+        // the device buffer replaces the host extraction, see build_h_nextn_dev()
+        if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+            ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+            GGML_ASSERT(backend_h != nullptr);
+
+            const uint32_t n_embd  = hparams.n_embd_nextn();
+            float * embd_nextn_out = embd_nextn.data + offset*n_embd;
+
+            GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+            ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+            extract_all_idxs = extract_all_idxs || !masked;
+        }
+    }
+
+    if (extract_all_idxs) {
+        GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+        GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+        const auto & batch_idxs = ubatch.data->batch_idxs;
+        embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+    }
+
+    if (has_samplers) {
+        const auto stride = n_vocab;
+
+        // async copy the sampling data from the backend to the host
+        copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+        copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+        copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+        copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+    }
+
+    // every output copy of this ubatch's graph is enqueued
+    notify_outputs_enqueued();
+}
+
+void llama_context::record_batch_events(const decode_outputs & out) {
+    const bool write_h_nextn       = out.write_h_nextn;
+    llama_context * state_src      = out.state_src;
+    ggml_backend_t  state_backend  = out.state_backend;
+    llama_context * inject_src     = out.inject_src;
+    ggml_backend_t  inject_backend = out.inject_backend;
+
+    if (layer_inp_dev && ev_layer_inp_written) {
+        ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+    }
+    if (write_h_nextn) {
+        ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+        ev_h_nextn_written_recorded = true;
+    }
+    if (state_src) {
+        if (state_backend) {
+            ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
+            state_src->ev_h_nextn_read_recorded = true;
+        } else {
+            synchronize();
+        }
+    }
+    if (inject_src) {
+        if (inject_backend) {
+            ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
+            inject_src->ev_layer_inp_read_recorded = true;
+        } else {
+            synchronize();
+        }
+    }
+}
+
+bool llama_context::state_late_tokens(const llama_token * tokens, int32_t n_tokens) {
+    if (!entered_pending || tokens == nullptr || n_tokens < 0 || (size_t) n_tokens != entered_late.size()) {
+        return false;
+    }
+
+    const llama_ubatch & ubatch = decoded_ubatch;
+
+    // the batch's ids, each late entry's replaced by the one stated
+    std::vector<llama_token> ids(ubatch.token, ubatch.token + ubatch.n_tokens);
+    for (size_t l = 0; l < entered_late.size(); ++l) {
+        uint32_t i = 0;
+        while (i < ubatch.n_tokens && !(ubatch.seq_id[i][0] == entered_late[l].first && ubatch.pos[i] == entered_late[l].second)) {
+            ++i;
+        }
+        if (i == ubatch.n_tokens) {
+            return false;
+        }
+        ids[i] = tokens[l];
+    }
+
+    if (!restate_tokens(ids.data(), (int32_t) ids.size())) {
+        return false;
+    }
+    entered_stated = true;
+
+    return true;
+}
+
+bool llama_context::finish_entered_decode() {
+    // a graph swapped in since did not run the batch
+    if (!entered_pending || !entered_stated || entered_outputs.res != gf_res_prev_active) {
+        return false;
+    }
+    entered_pending = false;
+
+    queue_ubatch_outputs(entered_outputs, decoded_ubatch);
+    record_batch_events(entered_outputs);
+
+    return true;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2904,6 +3167,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                 __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
         return -1;
+    }
+
+    // the late entries, see llama_batch_ext_add_late()
+    std::vector<std::pair<llama_seq_id, llama_pos>> late;
+    for (const auto & tok : batch_inp.tokens) {
+        if (tok.late) {
+            late.emplace_back(*tok.seq_ids.begin(), tok.pos[0]);
+        }
+    }
+    if (!late.empty()) {
+        if (!takes_late_tokens() || batch_inp.n_embd > 0 || batch_inp.tokens.size() > cparams.n_ubatch) {
+            LLAMA_LOG_ERROR("%s: the context takes no late tokens, or the batch holds embeddings or more than one ubatch\n", __func__);
+            return -1;
+        }
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.seq_ids.size() != 1 || tok.embd_row >= 0) {
+                LLAMA_LOG_ERROR("%s: a batch with late tokens holds tokens of one sequence each\n", __func__);
+                return -1;
+            }
+        }
     }
 
     const bool has_embd_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].embd_row >= 0;
@@ -3122,7 +3405,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    decoded_res = nullptr;
+    int32_t n_ubatches_decoded = 0;
+
+    entered_pending = false;
+    entered_stated  = false;
+    entered_late    = late;
+    decode_outputs batch_outputs;
+    batch_outputs.n_outputs_all  = n_outputs_all;
+    batch_outputs.write_h_nextn  = write_h_nextn;
+    batch_outputs.has_samplers   = has_samplers;
+    batch_outputs.state_src      = state_src;
+    batch_outputs.state_backend  = state_backend;
+    batch_outputs.inject_src     = inject_src;
+    batch_outputs.inject_backend = inject_backend;
+
     do {
+        if (entered_pending) {
+            LLAMA_LOG_ERROR("%s: a batch with late tokens was split into ubatches\n", __func__);
+            return -3;
+        }
+
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -3181,163 +3484,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
 
-        auto * t_logits  = res->get_logits();
-        auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
-        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+        // only a batch of one ubatch can have its tokens restated
+        decoded_res    = n_ubatches_decoded++ == 0 ? res : nullptr;
+        decoded_ubatch = ubatch;
 
-        if (t_embd && res->get_embd_pooled()) {
-            t_embd = res->get_embd_pooled();
+        decode_outputs out = batch_outputs;
+        out.res            = res;
+        out.n_outputs_prev = n_outputs_prev;
+        out.n_tokens_prev  = n_tokens_prev;
+        if (!entered_late.empty()) {
+            // the driver holds the graph: its outputs are queued once it ran, see finish_entered_decode()
+            entered_outputs = out;
+            entered_pending = true;
+        } else {
+            queue_ubatch_outputs(out, ubatch);
         }
-
-        auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
-
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
-
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
-
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
-            }
-        }
-
-        // extract embeddings
-        if (embd.data && t_embd_span) {
-            output_embd_spans(ubatch, t_embd_span);
-        } else if (embd.data && t_embd && n_outputs > 0) {
-            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
-            GGML_ASSERT(backend_embd != nullptr);
-
-            switch (cparams.pooling_type) {
-                case LLAMA_POOLING_TYPE_NONE:
-                    {
-                        // extract token embeddings
-                        GGML_ASSERT(embd.data != nullptr);
-                        const uint32_t n_embd_out = hparams.n_embd_out();
-                        float * embd_out = embd.data + n_outputs_prev*n_embd_out;
-
-                        if (n_outputs) {
-                            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                            GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_MEAN:
-                case LLAMA_POOLING_TYPE_CLS:
-                case LLAMA_POOLING_TYPE_LAST:
-                    {
-                        // extract sequence embeddings (cleared before processing each batch)
-                        auto & embd_seq_out = embd_seq;
-
-                        // use n_embd_out (not n_embd_inp) - the pooled embedding has the model's
-                        // output dimension, which differs from input dimension for deepstack models (e.g. qwen3vl)
-                        const uint32_t n_embd_out = hparams.n_embd_out();
-
-                        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                            const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
-                            const int32_t      seq_idx = ubatch.seq_idx[seq_id];
-
-                            embd_seq_out[seq_id].resize(n_embd_out);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_embd_out*seq_idx)*sizeof(float), n_embd_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_RANK:
-                    {
-                        // extract the rerank score - n_cls_out floats per sequence
-                        auto & embd_seq_out = embd_seq;
-
-                        const uint32_t n_cls_out = hparams.n_cls_out;
-
-                        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                            const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
-                            const int32_t      seq_idx = ubatch.seq_idx[seq_id];
-
-                            embd_seq_out[seq_id].resize(n_cls_out);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_cls_out*seq_idx)*sizeof(float), n_cls_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_UNSPECIFIED:
-                    {
-                        GGML_ABORT("unknown pooling type");
-                    }
-            }
-        }
-
-        // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
-
-        // extract nextn embeddings before
-        // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
-        {
-            const bool masked    = cparams.embeddings_nextn_masked;
-            const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
-            const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
-
-            // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
-                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
-                GGML_ASSERT(backend_h != nullptr);
-
-                const uint32_t n_embd  = hparams.n_embd_nextn();
-                float * embd_nextn_out = embd_nextn.data + offset*n_embd;
-
-                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
-                extract_all_idxs = extract_all_idxs || !masked;
-            }
-        }
-
-        if (extract_all_idxs) {
-            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
-            GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
-            const auto & batch_idxs = ubatch.data->batch_idxs;
-            embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
-        }
-
-        if (has_samplers) {
-            const auto stride = n_vocab;
-
-            // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
-        }
-
-        // every output copy of this ubatch's graph is enqueued
-        notify_outputs_enqueued();
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
 
-    if (layer_inp_dev && ev_layer_inp_written) {
-        ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
-    }
-    if (write_h_nextn) {
-        ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
-        ev_h_nextn_written_recorded = true;
-    }
-    if (state_src) {
-        if (state_backend) {
-            ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
-            state_src->ev_h_nextn_read_recorded = true;
-        } else {
-            synchronize();
-        }
-    }
-    if (inject_src) {
-        if (inject_backend) {
-            ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
-            inject_src->ev_layer_inp_read_recorded = true;
-        } else {
-            synchronize();
-        }
+    if (!entered_pending) {
+        record_batch_events(batch_outputs);
     }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
@@ -5614,6 +5782,18 @@ bool llama_kept_graph_swap(llama_context * ctx, llama_kept_graph * kept) {
 
 size_t llama_kept_graph_size(llama_context * ctx, const llama_kept_graph * kept) {
     return ctx->kept_graph_size(kept);
+}
+
+bool llama_takes_late_tokens(const llama_context * ctx) {
+    return ctx->takes_late_tokens();
+}
+
+bool llama_state_late_tokens(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
+    return ctx->state_late_tokens(tokens, n_tokens);
+}
+
+bool llama_finish_decode(llama_context * ctx) {
+    return ctx->finish_entered_decode();
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

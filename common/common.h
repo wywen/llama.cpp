@@ -1178,6 +1178,7 @@ struct common_batch {
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
         const embd_source * source = nullptr;
         int32_t source_row = 0;
+        bool         late = false; // see add_late()
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1201,6 +1202,9 @@ struct common_batch {
 
     // returns the batch index
     int32_t add(llama_token id, llama_pos pos, llama_seq_id seq_id, bool output);
+
+    // add a token whose id is not known yet, see llama_batch_ext_add_late(); returns the batch index
+    int32_t add_late(llama_pos pos, llama_seq_id seq_id, bool output);
 
     // same, with the entry shared by all seq_ids (must not be empty)
     int32_t add(llama_token id, llama_pos pos, const std::vector<llama_seq_id> & seq_ids, bool output);

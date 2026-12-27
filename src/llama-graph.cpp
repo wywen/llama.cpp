@@ -209,6 +209,23 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_embd::set_tokens(const llama_ubatch * ubatch, const llama_memory_i * memory) {
+    GGML_UNUSED(memory);
+
+    // a mixed ubatch is not restated, see llama_context::restate_tokens()
+    if (ubatch->token && tokens) {
+        ggml_backend_tensor_set(tokens, ubatch->token, 0, ubatch->n_tokens*ggml_element_size(tokens));
+    }
+}
+
+void llm_graph_input_embd_h::set_tokens(const llama_ubatch * ubatch, const llama_memory_i * memory) {
+    GGML_UNUSED(memory);
+
+    if (ubatch->token && tokens) {
+        ggml_backend_tensor_set(tokens, ubatch->token, 0, ubatch->n_tokens*ggml_element_size(tokens));
+    }
+}
+
 void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     ASSERT_EMBD_OR_TOKEN(*ubatch);
 
@@ -1672,6 +1689,12 @@ void llm_graph_result::reset() {
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     for (auto & input : inputs) {
         input->set_input(ubatch);
+    }
+}
+
+void llm_graph_result::set_tokens(const llama_ubatch * ubatch, const llama_memory_i * memory) const {
+    for (auto & input : inputs) {
+        input->set_tokens(ubatch, memory);
     }
 }
 

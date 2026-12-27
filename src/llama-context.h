@@ -170,6 +170,10 @@ struct llama_context {
     void               kept_graph_free(llama_kept_graph * kept);
     bool               kept_graph_swap(llama_kept_graph * kept);
     size_t             kept_graph_size(const llama_kept_graph * kept) const;
+
+    bool takes_late_tokens() const;
+    bool state_late_tokens(const llama_token * tokens, int32_t n_tokens);
+    bool finish_entered_decode();
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -556,6 +560,40 @@ private:
 
     // bumped whenever kept graphs expire; a kept graph of another generation holds nothing to reuse
     uint64_t kept_graph_generation = 0;
+
+    // the batch decoded last, if it was one ubatch, and the graph that ran it, see restate_tokens()
+    const llm_graph_result * decoded_res = nullptr;
+    llama_ubatch             decoded_ubatch = {};
+    std::vector<llama_token> decoded_tokens;
+
+    // what queues a decoded ubatch's outputs and records its batch's events
+    struct decode_outputs {
+        const llm_graph_result * res = nullptr;
+
+        int64_t  n_outputs_prev = 0;
+        int64_t  n_tokens_prev  = 0;
+        uint32_t n_outputs_all  = 0;
+
+        bool write_h_nextn = false;
+        bool has_samplers  = false;
+
+        llama_context * state_src      = nullptr;
+        ggml_backend_t  state_backend  = nullptr;
+        llama_context * inject_src     = nullptr;
+        ggml_backend_t  inject_backend = nullptr;
+    };
+
+    void queue_ubatch_outputs(const decode_outputs & out, const llama_ubatch & ubatch);
+    void record_batch_events(const decode_outputs & out);
+
+    // a decode of a batch with late tokens enters its graph and leaves the outputs to finish_entered_decode():
+    // the late entries by sequence and position, and whether their ids were stated
+    bool           entered_pending = false;
+    bool           entered_stated  = false;
+    decode_outputs entered_outputs;
+    std::vector<std::pair<llama_seq_id, llama_pos>> entered_late;
+
+    bool restate_tokens(const llama_token * tokens, int32_t n_tokens);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

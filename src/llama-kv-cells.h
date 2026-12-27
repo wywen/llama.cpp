@@ -410,6 +410,22 @@ public:
         return ext[(--it)->second].tok;
     }
 
+    // record tok as the token of every cell of sequence seq_id at position p, return how many cells that was
+    uint32_t seq_pos_tok_set(llama_seq_id seq_id, llama_pos p, llama_token tok) {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        const auto & sp = seq_pos[seq_id];
+
+        uint32_t n = 0;
+        for (auto it = sp.lower_bound({ p, 0 }); it != sp.end() && it->first == p; ++it) {
+            ext[it->second].tok = tok;
+            n++;
+        }
+
+        return n;
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());

@@ -1600,6 +1600,15 @@ int32_t llama_batch_ext_add(llama_batch_ext * batch, llama_seq_id seq_id) {
     return batch->add_token(seq_id);
 }
 
+int32_t llama_batch_ext_add_late(llama_batch_ext * batch, llama_seq_id seq_id) {
+    // any id of the vocabulary serves until the token is stated
+    const int32_t idx = llama_batch_ext_add_token(batch, seq_id, 0);
+    if (idx >= 0) {
+        batch->tokens[idx].late = true;
+    }
+    return idx;
+}
+
 int32_t llama_batch_ext_add_token(llama_batch_ext * batch, llama_seq_id seq_id, llama_token id) {
     int32_t idx = batch->add_token(seq_id);
     if (idx < 0) {

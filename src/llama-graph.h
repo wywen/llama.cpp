@@ -120,6 +120,14 @@ public:
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
+    // write again what set_input() made from the ubatch's token ids, after they changed, and nothing else
+    // memory holds the tokens before the ubatch, with the ubatch's own already corrected
+    // see llama_state_late_tokens()
+    virtual void set_tokens(const llama_ubatch * ubatch, const llama_memory_i * memory) {
+        GGML_UNUSED(ubatch);
+        GGML_UNUSED(memory);
+    }
+
     // return true if the resulting input tensors using the provided graph parameters would be
     //   the same as the previous input tensors that we have currently stored in the object
     virtual bool can_reuse(const llm_graph_params & params) {
@@ -141,6 +149,7 @@ public:
     virtual ~llm_graph_input_embd() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    void set_tokens(const llama_ubatch * ubatch, const llama_memory_i * memory) override;
 
     bool can_reuse(const llm_graph_params & params) override;
 
@@ -164,6 +173,7 @@ public:
     virtual ~llm_graph_input_embd_h() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    void set_tokens(const llama_ubatch * ubatch, const llama_memory_i * memory) override;
 
     bool can_reuse(const llm_graph_params & params) override;
 
@@ -1051,6 +1061,7 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    void set_tokens(const llama_ubatch * ubatch, const llama_memory_i * memory) const;
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it

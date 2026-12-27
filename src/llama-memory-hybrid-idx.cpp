@@ -308,6 +308,19 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
     }
 }
 
+bool llama_memory_hybrid_idx::seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) {
+    if (!llama_memory_hybrid::seq_tok_set(seq_id, pos, tok)) {
+        return false;
+    }
+
+    if (mem_idx) {
+        // the index cache may hold no cell at the position, and nothing reads a token from it
+        mem_idx->seq_tok_set(seq_id, pos, tok);
+    }
+
+    return true;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
 

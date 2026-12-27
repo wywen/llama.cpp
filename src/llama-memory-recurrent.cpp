@@ -466,6 +466,11 @@ llama_pos llama_memory_recurrent::seq_pos_max(llama_seq_id seq_id) const {
     return result;
 }
 
+bool llama_memory_recurrent::seq_tok_set(llama_seq_id /*seq_id*/, llama_pos /*pos*/, llama_token /*tok*/) {
+    // no token is recorded
+    return true;
+}
+
 void llama_memory_recurrent::cells_snapshot_to(llama_memory_recurrent_cells & out) const {
     out.cells    = cells;
     out.head     = head;

@@ -88,6 +88,7 @@ public:
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
+    bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
 
     // all three caches' cells, plus the pool layout and the stale positions that decide what the next ubatch re-pools
     llama_memory_cells_t cells_snapshot(llama_seq_id seq_id) const override;

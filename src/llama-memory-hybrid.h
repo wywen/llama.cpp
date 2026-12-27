@@ -80,6 +80,7 @@ public:
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
 
     // the attention part is scoped like llama_kv_cache (the stream of seq_id), the recurrent part covers every sequence
     // restore is all or nothing
