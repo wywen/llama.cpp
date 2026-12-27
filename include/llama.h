@@ -1349,6 +1349,24 @@ extern "C" {
     // (GGML_BACKEND_SCHED_REWRITE_RESERVE) must cover every variant the caller uses.
     LLAMA_API void llama_set_graph_variant(struct llama_context * ctx, uint32_t variant);
 
+    // A graph a context has set aside: the graph it ran last when the kept graph was swapped in, and what its scheduler
+    // holds about it. The caller owns it and decides which to keep; a new one holds no graph.
+    // Kept graphs need a scheduler driver that allocates (ggml_backend_sched_set_driver), as each keeps its addresses
+    // in the compute buffers. A reserve, a memory update and the optimizer empty every kept graph: swapped in, it is
+    // built again. A driver that moves the buffers must swap in new ones and free the old.
+    struct llama_kept_graph;
+
+    // NULL without a driver that allocates
+    LLAMA_API struct llama_kept_graph * llama_kept_graph_new (struct llama_context * ctx);
+    // Waits for the context's backends first, which may still compute the graph
+    LLAMA_API void                      llama_kept_graph_free(struct llama_context * ctx, struct llama_kept_graph * kept);
+    // Exchanges the graph the context ran last with the one `kept` holds. The context reuses the graph swapped in if it
+    // still fits the next batch, whichever graphs it computed since, and else builds a graph in its place.
+    // Returns false, changing nothing, without a driver that allocates
+    LLAMA_API bool                      llama_kept_graph_swap(struct llama_context * ctx, struct llama_kept_graph * kept);
+    // The host memory of the graph `kept` holds in bytes; NULL is the graph the context ran last
+    LLAMA_API size_t                    llama_kept_graph_size(struct llama_context * ctx, const struct llama_kept_graph * kept);
+
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
