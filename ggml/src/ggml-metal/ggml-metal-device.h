@@ -81,6 +81,12 @@ void ggml_metal_encoder_free(ggml_metal_encoder_t encoder);
 void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const char * name);
 void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder);
 
+// the pipeline is an id<MTLComputePipelineState>, see ggml_backend_metal_pipeline_visit_t
+typedef void (*ggml_metal_pipeline_visit_t)(void * pipeline, void * user_data);
+
+// call visit, unless it is NULL, with each pipeline set from here on
+void ggml_metal_encoder_visit_pipelines(ggml_metal_encoder_t encoder, ggml_metal_pipeline_visit_t visit, void * user_data);
+
 void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_metal_pipeline_with_params pipeline);
 
 void ggml_metal_encoder_set_bytes (ggml_metal_encoder_t encoder, void * data, size_t size, int idx);

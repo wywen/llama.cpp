@@ -33,6 +33,9 @@ void ggml_metal_op_state_kernels(ggml_metal_op_t ctx, const struct ggml_backend_
 // how many kernels stated as a fusion the context encoded without it
 int ggml_metal_op_n_refused(ggml_metal_op_t ctx);
 
+// have the context's encoder call visit, unless it is NULL, with each pipeline it sets; before the first encode
+void ggml_metal_op_visit_pipelines(ggml_metal_op_t ctx, ggml_metal_pipeline_visit_t visit, void * user_data);
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 //

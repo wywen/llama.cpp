@@ -789,6 +789,12 @@ enum ggml_status ggml_backend_metal_encode_kernels(
 }
 
 enum ggml_status ggml_backend_metal_compile_nodes(ggml_backend_t backend, struct ggml_cgraph * graph, int i0, int i1) {
+    return ggml_backend_metal_visit_pipelines(backend, graph, i0, i1, NULL, NULL);
+}
+
+enum ggml_status ggml_backend_metal_visit_pipelines(
+        ggml_backend_t backend, struct ggml_cgraph * graph, int i0, int i1,
+        ggml_backend_metal_pipeline_visit_t visit, void * user_data) {
     if (!ggml_backend_is_metal(backend)) {
         GGML_LOG_ERROR("%s: not a Metal backend\n", __func__);
         return GGML_STATUS_FAILED;
@@ -799,7 +805,7 @@ enum ggml_status ggml_backend_metal_compile_nodes(ggml_backend_t backend, struct
         return GGML_STATUS_FAILED;
     }
 
-    ggml_metal_compile_nodes((ggml_metal_t)backend->context, graph, i0, i1);
+    ggml_metal_compile_nodes((ggml_metal_t)backend->context, graph, i0, i1, visit, user_data);
 
     return GGML_STATUS_SUCCESS;
 }

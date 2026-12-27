@@ -398,7 +398,8 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
 // with kernels (NULL: none stated), which tile [i0, i1), each kernel's fusion is the stated one; returns how many of
 // the kernels stated as a fusion were encoded without it
 static int ggml_metal_encode_range(ggml_metal_t ctx, ggml_metal_cmd_buf_t cmd_buf, struct ggml_cgraph * gf,
-        int i0, int i1, bool use_capture, const struct ggml_backend_metal_kernel * kernels, int n_kernels) {
+        int i0, int i1, bool use_capture, const struct ggml_backend_metal_kernel * kernels, int n_kernels,
+        ggml_metal_pipeline_visit_t visit, void * user_data) {
     ggml_metal_op_t op = ggml_metal_op_init(
         ctx->dev,
         cmd_buf,
@@ -413,6 +414,8 @@ static int ggml_metal_encode_range(ggml_metal_t ctx, ggml_metal_cmd_buf_t cmd_bu
     if (kernels != NULL) {
         ggml_metal_op_state_kernels(op, kernels, n_kernels);
     }
+
+    ggml_metal_op_visit_pipelines(op, visit, user_data);
 
     for (int idx = 0; idx < ggml_metal_op_n_nodes(op); ++idx) {
         const int res = ggml_metal_op_encode(op, idx);
@@ -867,7 +870,7 @@ void ggml_metal_encode_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, int i0, 
 
     // the encoders are autoreleased; the caller's thread may have no pool
     @autoreleasepool {
-        ggml_metal_encode_range(ctx, cmd_buf, gf, i0, i1, false, NULL, 0);
+        ggml_metal_encode_range(ctx, cmd_buf, gf, i0, i1, false, NULL, 0, NULL, NULL);
     }
 }
 
@@ -879,14 +882,15 @@ int ggml_metal_encode_kernels(ggml_metal_t ctx, struct ggml_cgraph * gf,
     // the encoders are autoreleased; the caller's thread may have no pool
     @autoreleasepool {
         return ggml_metal_encode_range(ctx, cmd_buf, gf, kernels[0].i0, kernels[n_kernels - 1].i1, false,
-                kernels, n_kernels);
+                kernels, n_kernels, NULL, NULL);
     }
 }
 
-void ggml_metal_compile_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, int i0, int i1) {
+void ggml_metal_compile_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, int i0, int i1,
+        ggml_metal_pipeline_visit_t visit, void * user_data) {
     // the range is walked as an encode into a command buffer walks it, by an encoder that encodes nothing
     @autoreleasepool {
-        ggml_metal_encode_range(ctx, NULL, gf, i0, i1, false, NULL, 0);
+        ggml_metal_encode_range(ctx, NULL, gf, i0, i1, false, NULL, 0, visit, user_data);
     }
 }
 
@@ -973,7 +977,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
 
-        ggml_metal_encode_range(ctx, (ggml_metal_cmd_buf_t) cmd_buf, ctx->gf, idx_start, idx_end, ctx->capture_compute == 0, NULL, 0);
+        ggml_metal_encode_range(ctx, (ggml_metal_cmd_buf_t) cmd_buf, ctx->gf, idx_start, idx_end, ctx->capture_compute == 0, NULL, 0, NULL, NULL);
 
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];

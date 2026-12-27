@@ -34,12 +34,13 @@ void             ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph 
 // See ggml_backend_metal_encode_nodes; the range is valid and cmd_buf is not NULL.
 void ggml_metal_encode_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, int i0, int i1, ggml_metal_cmd_buf_t cmd_buf);
 
-// See ggml_backend_metal_compile_nodes; the range is valid.
 // encode the kernels, which tile a range of gf, with each kernel's stated fusion; how many stated fusions did not fire
 int ggml_metal_encode_kernels(ggml_metal_t ctx, struct ggml_cgraph * gf,
         const struct ggml_backend_metal_kernel * kernels, int n_kernels, ggml_metal_cmd_buf_t cmd_buf);
 
-void ggml_metal_compile_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, int i0, int i1);
+// See ggml_backend_metal_visit_pipelines; visit may be NULL.
+void ggml_metal_compile_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, int i0, int i1,
+        ggml_metal_pipeline_visit_t visit, void * user_data);
 
 // See ggml_backend_metal_commit_fence.
 void ggml_metal_commit_fence(ggml_metal_t ctx);
