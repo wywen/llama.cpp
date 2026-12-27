@@ -11,6 +11,8 @@
 //   graph computed fused only may leave the compile the unfused kernels to compile;
 // - a chain of additions, which fuses only addends in one Metal buffer, compiles without memory, and a compute of it
 //   with the addends in one buffer, in two or in three compiles nothing more;
+// - a matrix product reads an operand off the alignment of a matrix load through another kernel: a compile without memory
+//   finds that from the operand's offset, and a compute of the product compiles nothing more;
 // - tensors in a buffer over caller ranges with no Metal buffer compile;
 // - fusion statistics do not count a compile;
 // - a range outside the graph and a backend that is not Metal fail.
@@ -356,6 +358,65 @@ static void test_add_chain(fixture & f) {
     printf("     %-20s %zu pipelines compiled by the compile, none by the computes\n", sc, compiled - before);
 }
 
+// a product whose second operand is a view `offs` bytes into its root tensor
+struct offset_product_graph {
+    ggml_context        * ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_cgraph         * gf  = nullptr;
+
+    offset_product_graph(size_t offs, ggml_backend_t backend, bool allocate) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*8 + ggml_graph_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx = ggml_init(params);
+
+        // 33 result rows, a shape no other scenario's product has
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kRows, 33);
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kRows*32 + 4);
+        ggml_tensor * v = ggml_view_2d(ctx, x, kRows, 32, kRows*sizeof(float), offs);
+
+        gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, ggml_mul_mat(ctx, w, v));
+
+        if (allocate) {
+            buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            if (buf != nullptr) {
+                ggml_backend_buffer_clear(buf, 0);
+            }
+        }
+    }
+
+    ~offset_product_graph() {
+        if (buf != nullptr) {
+            ggml_backend_buffer_free(buf);
+        }
+        ggml_free(ctx);
+    }
+};
+
+// the kernel of a product depends on where its operands lie: compiled without memory, each placement's is the one its
+// compute sets
+static void test_offset_operand(fixture & f) {
+    const char * sc = "offset-operand";
+
+    for (const size_t offs : { (size_t) 0, sizeof(float) }) {
+        const offset_product_graph bare(offs, f.backend, false);
+        const size_t before = f.n_pipelines();
+        char what[128];
+        snprintf(what, sizeof(what), "an operand %zu bytes into its root compiles a pipeline of its own", offs);
+        check(ggml_backend_metal_compile_nodes(f.backend, bare.gf, 0, ggml_graph_n_nodes(bare.gf)) == GGML_STATUS_SUCCESS &&
+                f.n_pipelines() == before + 1, sc, what);
+
+        const size_t compiled = f.n_pipelines();
+        const offset_product_graph real(offs, f.backend, true);
+        check(real.buf != nullptr, sc, "the computed copy is allocated");
+        snprintf(what, sizeof(what), "an operand %zu bytes into its root: the compute compiles nothing more", offs);
+        check(ggml_backend_graph_compute(f.backend, real.gf) == GGML_STATUS_SUCCESS && f.n_pipelines() == compiled, sc, what);
+    }
+}
+
 // tensors in a range with no Metal buffer compile
 static void test_unbacked_range(fixture & f) {
     const char * sc = "unbacked-range";
@@ -431,6 +492,7 @@ int main(void) {
     test_compile_first(f);
     test_compute_first(f);
     test_add_chain(f);
+    test_offset_operand(f);
     test_unbacked_range(f);
     test_refused(f);
 

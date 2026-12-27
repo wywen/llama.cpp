@@ -1007,7 +1007,10 @@ static bool ggml_metal_mul_mm_is_aligned(const ggml_tensor * t) {
         default: break;
     }
 
-    if ((uintptr_t) t->data % align != 0) {
+    // a tensor with no memory yet (ggml_backend_metal_compile_nodes) lies at its offset in a root tensor, which buffers align
+    const uintptr_t addr = t->data ? (uintptr_t) t->data : (uintptr_t) t->view_offs;
+
+    if (addr % align != 0) {
         return false;
     }
 
