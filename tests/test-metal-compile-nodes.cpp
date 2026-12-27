@@ -15,6 +15,7 @@
 //   finds that from the operand's offset, and a compute of the product compiles nothing more;
 // - tensors in a buffer over caller ranges with no Metal buffer compile;
 // - fusion statistics do not count a compile;
+// - a visit is handed every kernel's pipeline, whether the visit compiled it or found it compiled;
 // - a range outside the graph and a backend that is not Metal fail.
 //
 // Each graph holds a fusable run (an RMS norm and the multiply after it) and matrix products of distinct types and widths.
@@ -27,6 +28,7 @@
 #include "ggml-backend.h"
 #include "ggml-metal.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -220,6 +222,31 @@ static void test_compile_first(fixture & f) {
     check(f.fusions() > 0, sc, "the compute fuses the run the compile walked");
     check(f.n_pipelines() == compiled, sc, "the compute compiles no pipeline the compile did not");
     printf("     %-20s %zu pipelines compiled by the compile, none by the compute\n", sc, compiled - before);
+}
+
+// a visit is handed the pipeline of each kernel of the walk, compiled by it or before
+static void test_visit(fixture & f) {
+    const char * sc = "visit";
+
+    const auto collect = [](void * pipeline, void * user_data) {
+        static_cast<std::vector<void *> *>(user_data)->push_back(pipeline);
+    };
+    const built_graph bare(graph_kind::f32_wide, f.backend, false);
+    std::vector<void *> first;
+    check(ggml_backend_metal_visit_pipelines(f.backend, bare.gf, 0, bare.n_nodes(), collect, &first) == GGML_STATUS_SUCCESS,
+            sc, "a graph whose tensors have no memory is visited");
+    check(!first.empty() && std::find(first.begin(), first.end(), nullptr) == first.end(), sc, "every kernel has a pipeline");
+
+    const size_t compiled = f.n_pipelines();
+    std::vector<void *> again;
+    check(ggml_backend_metal_visit_pipelines(f.backend, bare.gf, 0, bare.n_nodes(), collect, &again) == GGML_STATUS_SUCCESS &&
+            f.n_pipelines() == compiled && again == first, sc, "a second visit compiles nothing and sees the same pipelines");
+
+    std::vector<void *> none;
+    check(ggml_backend_metal_visit_pipelines(f.backend, bare.gf, 0, 0, collect, &none) == GGML_STATUS_SUCCESS && none.empty(),
+            sc, "an empty range visits nothing");
+    check(ggml_backend_metal_visit_pipelines(f.backend, bare.gf, 0, bare.n_nodes() + 1, collect, &none) == GGML_STATUS_FAILED &&
+            none.empty(), sc, "a range outside the graph fails and visits nothing");
 }
 
 // computed first, fused and with fusion off, the graph's pipelines are every one its compile looks up; the compile also
@@ -490,6 +517,7 @@ int main(void) {
     }
 
     test_compile_first(f);
+    test_visit(f);
     test_compute_first(f);
     test_add_chain(f);
     test_offset_operand(f);

@@ -838,6 +838,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+
+    ggml_metal_pipeline_visit_t visit;
+    void * visit_data;
 };
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
@@ -885,12 +888,21 @@ void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder) {
     [encoder->obj popDebugGroup];
 }
 
+void ggml_metal_encoder_visit_pipelines(ggml_metal_encoder_t encoder, ggml_metal_pipeline_visit_t visit, void * user_data) {
+    encoder->visit = visit;
+    encoder->visit_data = user_data;
+}
+
 void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_metal_pipeline_with_params pipeline) {
     if (!pipeline.pipeline) {
         GGML_ABORT("%s: nil Metal pipeline (missing kernel; see compile_pipeline log above)\n", __func__);
     }
 
     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
+
+    if (encoder->visit) {
+        encoder->visit(pipeline.pipeline->obj, encoder->visit_data);
+    }
 }
 
 void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {

@@ -251,6 +251,10 @@ int ggml_metal_op_n_refused(ggml_metal_op_t ctx) {
     return ctx->n_refused;
 }
 
+void ggml_metal_op_visit_pipelines(ggml_metal_op_t ctx, ggml_metal_pipeline_visit_t visit, void * user_data) {
+    ggml_metal_encoder_visit_pipelines(ctx->enc, visit, user_data);
+}
+
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
     if (!ctx->mem_ranges) {
         return true;
