@@ -193,6 +193,11 @@ llama_pos llama_memory_hybrid::seq_pos_max(llama_seq_id seq_id) const {
     return std::min(mem_attn->seq_pos_max(seq_id), mem_recr->seq_pos_max(seq_id));
 }
 
+bool llama_memory_hybrid::seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) {
+    // the recurrent part records no token
+    return mem_attn->seq_tok_set(seq_id, pos, tok);
+}
+
 llama_memory_cells_t llama_memory_hybrid::cells_snapshot(llama_seq_id seq_id) const {
     auto * res = new llama_memory_hybrid_cells();
 

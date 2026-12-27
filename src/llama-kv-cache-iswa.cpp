@@ -175,6 +175,12 @@ llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
 }
 
+bool llama_kv_cache_iswa::seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) {
+    const bool base = kv_base->seq_tok_set(seq_id, pos, tok);
+    const bool swa  = kv_swa ->seq_tok_set(seq_id, pos, tok);
+    return base && swa;
+}
+
 llama_memory_swa_placement llama_kv_cache_iswa::swa_placement(llama_seq_id seq_id) const {
     return kv_swa->swa_placement(seq_id);
 }

@@ -327,6 +327,15 @@ llama_test(
 )
 set_tests_properties(test-kept-graphs PROPERTIES FIXTURES_REQUIRED generate-models)
 
+# Test that a context takes a batch whose token is stated late, using the generated dummy models
+llama_build(test-late-tokens.cpp)
+llama_test(
+    test-late-tokens
+    LABEL main
+    ARGS --models "${MODEL_DIR}"
+)
+set_tests_properties(test-late-tokens PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # Test that the graph variant keys graph reuse, using the generated dummy models
 llama_build(test-graph-variant.cpp)
 llama_test(
@@ -610,7 +619,7 @@ endif()
 
 # tests/sched-driver.h cuts a split's graph into views for the eval callback (ggml-impl.h)
 foreach(sched_driver_test
-        test-alloc test-kept-graphs test-graph-variant test-memory-buft test-plan-context
+        test-alloc test-kept-graphs test-graph-variant test-memory-buft test-plan-context test-late-tokens
         test-sched-caller-alloc test-sched-graph-rewrite test-sched-split-compute)
     if (TARGET ${sched_driver_test})
         target_include_directories(${sched_driver_test} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)

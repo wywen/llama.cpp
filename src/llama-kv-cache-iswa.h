@@ -77,6 +77,7 @@ public:
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
 
     llama_memory_swa_placement swa_placement(llama_seq_id seq_id) const override;
 
