@@ -35,7 +35,7 @@
 
 namespace {
 
-const char * const plan_archs[] = { "qwen35", "qwen35moe", "qwen4exp", "gemma4" };
+const char * const plan_archs[] = { "qwen35", "qwen35moe", "qwen4exp", "gemma4", "nemochonk" };
 
 // the architecture a generated model file is of: <arch>-<config>.gguf
 std::optional<std::string> file_arch(const std::string & file) {

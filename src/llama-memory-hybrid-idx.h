@@ -79,6 +79,9 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    // nullptr with a k-pool indexer: its pools are not bounded by the cells in view
+    llama_memory_context_ptr init_full_extent(uint32_t n_cells) override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     void clear(bool data) override;
@@ -211,6 +214,9 @@ public:
 
     // used to create a full-cache context
     explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
+
+    // used to create a full-cache context whose attention and indexer caches view min(n_cells, their size) cells
+    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t n_cells);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
