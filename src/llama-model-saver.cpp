@@ -224,6 +224,10 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
     add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm);
     add_kv(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func);
+    if (model->arch == LLM_ARCH_NEMOCHONK) {
+        add_kv(LLM_KV_ROUTER_BIAS_SPACE,             std::string(hparams.router_bias_on_logits ? "logit" : "score"));
+        add_kv(LLM_KV_SSM_DECAY_MIN,                 hparams.ssm_decay_min);
+    }
     add_kv(LLM_KV_EXPERT_GROUP_SCALE,                hparams.expert_group_scale);
     add_kv(LLM_KV_EXPERTS_PER_GROUP,                 hparams.n_group_experts);
     add_kv(LLM_KV_MOE_EVERY_N_LAYERS,                hparams.moe_every_n_layers);
@@ -574,6 +578,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->cont_hidden_b);
     add_tensor(model->cont_output);
     add_tensor(model->cont_output_b);
+    add_tensor(model->hc_head_read);
     add_tensor(model->hc_head_fn);
     add_tensor(model->hc_head_base);
     add_tensor(model->hc_head_scale);
