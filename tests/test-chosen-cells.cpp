@@ -105,7 +105,7 @@ static result test_model(const std::string & path) {
 
     llama_context * pool = make_ctx(model, 2);
     chunk_lists chunks = { { 9, 2, 11 }, { 9, 6, 0 } };
-    if (pool && llama_memory_set_cell_callback(llama_get_memory(pool), choose, &chunks)) {
+    if (pool && llama_memory_set_cell_callback(llama_get_memory(pool), choose, &chunks, false)) {
         res = result::ok;
 
         std::vector<std::vector<float>> together(2);
@@ -133,7 +133,7 @@ static result test_model(const std::string & path) {
         for (int i = 0; i < 3 && res == result::ok; ++i) {
             const llama_seq_id s = i % 2;
             llama_context * ctx = make_ctx(model, 1);
-            if (i == 2 && !llama_memory_set_cell_callback(llama_get_memory(ctx), choose, &chunks)) {
+            if (i == 2 && !llama_memory_set_cell_callback(llama_get_memory(ctx), choose, &chunks, false)) {
                 res = result::failed;
             }
             std::vector<float> alone;

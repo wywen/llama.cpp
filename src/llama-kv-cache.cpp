@@ -978,13 +978,15 @@ bool llama_kv_cache::takes_chosen_cells() const {
     return !other && n_stream == 1;
 }
 
-bool llama_kv_cache::set_cell_callback(llama_memory_cell_callback cb, void * user_data) {
+bool llama_kv_cache::set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) {
     if (!takes_chosen_cells()) {
         return false;
     }
 
     cb_cell      = cb;
     cb_cell_data = user_data;
+
+    this->columns_by_pos = cb && columns_by_pos;
 
     return true;
 }
@@ -1590,6 +1592,10 @@ bool llama_kv_cache::find_slot_by_position(const llama_ubatch & ubatch, uint32_t
 bool llama_kv_cache::find_slot_chosen(const llama_ubatch & ubatch, bool cont, slot_info::idx_vec_t & idxs) const {
     const auto & cells = v_cells[0];
 
+    if (columns_by_pos && ubatch.n_seqs_unq != 1) {
+        return false;
+    }
+
     std::vector<bool> taken(cells.size(), false);
 
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -1797,6 +1803,12 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
     const uint32_t n_pad = 256;
 
+    if (columns_by_pos) {
+        const llama_pos p_max = v_cells[0].pos_get(sinfo.idxs[0].back());
+
+        return std::min(get_size(), std::max(n_pad, GGML_PAD((uint32_t) p_max + 1, n_pad)));
+    }
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
@@ -1870,7 +1882,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 }
 
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
-    if (n_stream != 1) {
+    if (n_stream != 1 || columns_by_pos) {
         return 0;
     }
 
@@ -2425,6 +2437,18 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         if (rows) {
             GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
+        }
+
+        std::vector<int32_t> cell_of_pos;
+        if (columns_by_pos) {
+            GGML_ASSERT(!rows && n_stream == 1);
+
+            cell_of_pos.resize(n_kv);
+            for (int64_t p = 0; p < n_kv; ++p) {
+                cell_of_pos[p] = cb_cell(ubatch->seq_id[0][0], p, cb_cell_data);
+            }
+
+            rows = cell_of_pos.data();
         }
 
         GGML_ASSERT(n_tokens%n_stream == 0);

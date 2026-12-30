@@ -175,12 +175,12 @@ llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
 }
 
-bool llama_kv_cache_iswa::set_cell_callback(llama_memory_cell_callback cb, void * user_data) {
+bool llama_kv_cache_iswa::set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) {
     if (kv_swa->get_size() != kv_base->get_size() || !kv_swa->takes_chosen_cells() || !kv_base->takes_chosen_cells()) {
         return false;
     }
 
-    return kv_base->set_cell_callback(cb, user_data) && kv_swa->set_cell_callback(cb, user_data);
+    return kv_base->set_cell_callback(cb, user_data, columns_by_pos) && kv_swa->set_cell_callback(cb, user_data, columns_by_pos);
 }
 
 bool llama_kv_cache_iswa::seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) {

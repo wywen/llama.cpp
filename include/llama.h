@@ -1042,12 +1042,18 @@ extern "C" {
     // arguments and state that a decode does not change. A decode fails (llama_decode returns 1) and changes no cell
     // when a chosen cell is out of range, in use, or chosen twice in a ubatch, or a token is in several sequences.
     //
+    // With columns_by_pos, column j of a graph's attention mask is the cell of position j of the ubatch's sequence, and
+    // the graph has as many columns as the sequence has positions, whatever cells other sequences use. Column j of the
+    // graph's K and V views is still cell j: a caller sets this only if it rewrites each graph to read K and V by
+    // position. A ubatch then has one sequence, and the callback is also called when a graph's inputs are set.
+    //
     // Returns false, and changes nothing, unless the memory has an attention KV cache with one stream for all sequences
     // (kv_unified, or n_seq_max == 1) and a cell for every position (for a sliding window: swa_full).
     LLAMA_API bool llama_memory_set_cell_callback(
             llama_memory_t mem,
             llama_memory_cell_callback cb,
-            void * user_data);
+            void * user_data,
+            bool columns_by_pos);
 
     // States that positions [p0, p0 + n) of the sequence are in the given cells, whose data the caller put there, and in
     // no others. An empty cell takes the position and token; a cell in use must hold that position and, where tokens are
