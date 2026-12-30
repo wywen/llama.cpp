@@ -172,6 +172,15 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
     bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
 
+    bool set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) override;
+    bool seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) override;
+
+    // whether the caller can choose the cells of this cache
+    bool takes_chosen_cells() const;
+
+    // whether seq_set_cells() would take these cells
+    bool can_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) const;
+
     llama_memory_swa_placement swa_placement(llama_seq_id seq_id) const override;
 
     llama_memory_cells_t cells_snapshot(llama_seq_id seq_id) const override;
@@ -200,6 +209,9 @@ public:
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
+
+    // the columns of a graph's mask are positions, see llama_memory_set_cell_callback
+    bool get_columns_by_pos() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -365,6 +377,13 @@ private:
     // place position p at cell p % size: asked for at construction, and possible here (see swa_placement())
     bool pos_placement = false;
 
+    // chooses the cells of a ubatch in place of the search (see llama_memory_set_cell_callback)
+    llama_memory_cell_callback cb_cell = nullptr;
+    void * cb_cell_data = nullptr;
+
+    // the mask has a column for each position of the ubatch's sequence, not for each cell
+    bool columns_by_pos = false;
+
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
@@ -429,6 +448,10 @@ private:
     // place the n_tokens tokens of the s-th sequence of the ubatch at their positions' cells
     // return false, leaving idxs partly filled, when one of those cells is still needed
     bool find_slot_by_position(const llama_ubatch & ubatch, uint32_t s, uint32_t n_tokens, bool cont, slot_info::idx_vec_t & idxs) const;
+
+    // place the tokens of the ubatch at the cells cb_cell chooses
+    // return false, leaving idxs partly filled, when one of them cannot be taken
+    bool find_slot_chosen(const llama_ubatch & ubatch, bool cont, slot_info::idx_vec_t & idxs) const;
 
     size_t total_size() const;
 

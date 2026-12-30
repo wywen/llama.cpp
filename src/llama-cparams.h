@@ -29,6 +29,9 @@ struct llama_memory_cparams {
     // added to each layer number the context gives a name, see llama_context_params::layer_name_base
     uint32_t layer_name_base;
 
+    // the cells of each attention KV cache, see llama_context_params::n_kv_cells; 0 = n_ctx_seq
+    uint32_t n_kv_cells;
+
     // the context whose model weights or results this context reads, if any
     llama_context * ctx_other;
     // the memory is a view of ctx_other's memory (its cells, and its layers where shared), not one of its own

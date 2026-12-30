@@ -1,8 +1,10 @@
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -201,6 +203,218 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+    }
+
+    // the caller chooses the cells of a batch, and states which cells hold a sequence
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        const uint32_t n_chunk = 4;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        // the chunks of each sequence, in the order of its positions
+        std::vector<std::vector<int32_t>> chunks = { { 5, 1 }, { 5, 3 }, {} };
+
+        const auto choose = [](llama_seq_id seq_id, llama_pos pos, void * user_data) -> int32_t {
+            const auto & list = (*static_cast<std::vector<std::vector<int32_t>> *>(user_data))[seq_id];
+            const size_t i = pos/4;
+            return i < list.size() ? list[i]*4 + pos%4 : -1;
+        };
+
+        // the cells the tokens take, none when they are refused
+        auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n, bool cont = false) {
+            std::vector<llama_token>    token(n, 1);
+            std::vector<llama_pos>      pos(n);
+            std::vector<int32_t>        n_seq_id(n, 1);
+            std::vector<llama_seq_id *> seq_ids(n, &seq_id);
+            std::iota(pos.begin(), pos.end(), p0);
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = token.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_ids.data();
+            ubatch.seq_id_unq   = &seq_id;
+
+            const auto sinfo = kv.find_slot(ubatch, cont);
+            if (sinfo.empty()) {
+                return std::vector<uint32_t>();
+            }
+            kv.apply_ubatch(sinfo, ubatch);
+            return std::vector<uint32_t>(sinfo.idxs[0].begin(), sinfo.idxs[0].end());
+        };
+
+        const std::vector<llama_token> tokens(8, 1);
+
+        GGML_ASSERT(kv.set_cell_callback(choose, &chunks, false));
+
+        // a batch goes across two chunks that are apart, unless it asks for contiguous cells
+        GGML_ASSERT(add(0, 0, 6, true).empty());
+        GGML_ASSERT(kv.seq_pos_max(0) == -1);
+        GGML_ASSERT(add(0, 0, 6) == std::vector<uint32_t>({ 20, 21, 22, 23, 4, 5 }));
+
+        // a second sequence joins the shared chunk and writes in its own
+        const std::vector<int32_t> shared = { 20, 21, 22, 23 };
+        GGML_ASSERT(kv.seq_set_cells(1, 0, shared.data(), tokens.data(), n_chunk));
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 3);
+        GGML_ASSERT(add(1, 4, 2) == std::vector<uint32_t>({ 12, 13 }));
+        GGML_ASSERT(add(0, 6, 2) == std::vector<uint32_t>({ 6, 7 }));
+
+        // a cell in use, and a position with no chunk, refuse the batch and change nothing
+        GGML_ASSERT(add(1, 3, 1).empty());
+        GGML_ASSERT(add(1, 7, 2).empty());
+        GGML_ASSERT(kv.seq_pos_max(1) == 5);
+
+        // a cell that holds another position, a cell twice, and a cell out of range refuse the statement
+        for (const std::vector<int32_t> & bad : { std::vector<int32_t> { 21, 20 }, { 24, 24 }, { 24, 32 }, { 24, -1 } }) {
+            GGML_ASSERT(!kv.seq_set_cells(2, 0, bad.data(), tokens.data(), bad.size()));
+            GGML_ASSERT(kv.seq_pos_max(2) == -1);
+        }
+
+        // the cells of a copied chunk take the place of the ones the sequence had
+        const std::vector<int32_t> copied = { 28, 29 };
+        GGML_ASSERT(kv.seq_set_cells(1, 4, copied.data(), tokens.data(), copied.size()));
+        chunks[1][1] = 7;
+        chunks[2] = { 3 };
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 5);
+        GGML_ASSERT(add(2, 0, 2) == std::vector<uint32_t>({ 12, 13 }));
+        GGML_ASSERT(add(1, 6, 1) == std::vector<uint32_t>({ 30 }));
+
+        // cells no sequence is in come back at the positions stated for them
+        GGML_ASSERT(kv.seq_rm(0, -1, -1) && kv.seq_rm(1, -1, -1));
+        GGML_ASSERT(kv.seq_set_cells(0, 0, shared.data(), tokens.data(), n_chunk));
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 3);
+        GGML_ASSERT(add(0, 4, 1) == std::vector<uint32_t>({ 4 }));
+
+        // a state does not say which cells were chosen, so it is refused before anything is read or removed
+        {
+            struct : llama_io_read_i {
+                void   read(void *, size_t) override { GGML_ABORT("read of a refused state"); }
+                void   read_tensor(ggml_tensor *, size_t, size_t) override { GGML_ABORT("read of a refused state"); }
+                size_t n_bytes() override { return 0; }
+            } io;
+            for (const llama_seq_id seq_id : { -1, 0 }) {
+                bool refused = false;
+                try {
+                    kv.state_read(io, seq_id, 0);
+                } catch (const std::runtime_error &) {
+                    refused = true;
+                }
+                GGML_ASSERT(refused && kv.seq_pos_max(0) == 4);
+            }
+        }
+
+        // cells whose data waits for a shift are not stated anew
+        kv.seq_add(0, 0, -1, 1);
+        GGML_ASSERT(kv.get_has_shift());
+        GGML_ASSERT(!kv.seq_set_cells(0, 1, shared.data(), tokens.data(), n_chunk));
+
+        // without a callback the cache searches again
+        GGML_ASSERT(kv.set_cell_callback(nullptr, nullptr, false));
+        GGML_ASSERT(add(2, 2, 1).size() == 1);
+
+        // a cache whose sequences each have a stream takes no chosen cells
+        llama_kv_cache apart(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(!apart.set_cell_callback(choose, &chunks, false));
+        GGML_ASSERT(!apart.seq_set_cells(0, 0, shared.data(), tokens.data(), n_chunk));
+    }
+
+    // with a column for each position, the mask is as wide as the sequence and does not depend on where its cells are
+    for (const uint32_t n_swa : { 0, 3 }) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true, 1024, 2,
+                n_swa, n_swa ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        // positions 0..3 are at cells 900..903 and 4..7 at 40..43; the others are at empty cells and past the end
+        const auto choose = [](llama_seq_id, llama_pos pos, void *) -> int32_t {
+            return pos >= 4 && pos < 8 ? 36 + pos : pos >= 1024 ? pos - 1024 : 900 + pos;
+        };
+
+        std::vector<llama_token>    token(6, 1);
+        std::vector<llama_pos>      pos(6);
+        std::vector<int32_t>        n_seq_id(6, 1);
+        llama_seq_id                seq_id = 1;
+        std::vector<llama_seq_id *> seq_ids(6, &seq_id);
+        std::iota(pos.begin(), pos.end(), 0);
+
+        llama_ubatch ubatch = {};
+        ubatch.n_tokens     = 6;
+        ubatch.n_seq_tokens = 6;
+        ubatch.n_seqs       = 1;
+        ubatch.n_seqs_unq   = 1;
+        ubatch.n_pos        = 1;
+        ubatch.token        = token.data();
+        ubatch.pos          = pos.data();
+        ubatch.n_seq_id     = n_seq_id.data();
+        ubatch.seq_id       = seq_ids.data();
+        ubatch.seq_id_unq   = &seq_id;
+
+        for (const bool by_pos : { false, true }) {
+            GGML_ASSERT(kv.set_cell_callback(choose, nullptr, by_pos));
+            kv.clear(false);
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+
+            const uint32_t n_kv = kv.get_n_kv(sinfo);
+            GGML_ASSERT(n_kv == (by_pos ? 256 : 1024));
+
+            // a reserved graph has the layout of a decode's
+            GGML_ASSERT((llama_kv_cache_context(&kv).get_n_kv_rows() == 0) == by_pos);
+
+            // a position past the last column is refused, though it has a cell
+            for (llama_pos & p : pos) {
+                p += 1024;
+            }
+            GGML_ASSERT(kv.find_slot(ubatch, false).empty() == by_pos);
+            for (llama_pos & p : pos) {
+                p -= 1024;
+            }
+
+            ggml_context_ptr ctx(ggml_init({ 1024*1024, nullptr, false }));
+            ggml_backend_buffer_ptr buf(ggml_backend_cpu_buffer_from_ptr(ggml_get_mem_buffer(ctx.get()), ggml_get_mem_size(ctx.get())));
+            llm_attn_mask mask;
+            mask.raw = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_kv, 6);
+            mask.raw->buffer = buf.get();
+            kv.set_input_attn_mask(mask, &ubatch, true);
+
+            const float * data = (const float *) mask.raw->data;
+            for (uint32_t i = 0; i < 6; ++i) {
+                std::vector<bool> seen(n_kv, false);
+                for (uint32_t p = n_swa && i >= n_swa ? i - n_swa + 1 : 0; p <= i; ++p) {
+                    seen[by_pos ? p : choose(1, p, nullptr)] = true;
+                }
+                for (uint32_t j = 0; j < n_kv; ++j) {
+                    GGML_ASSERT((data[i*n_kv + j] == 0.0f) == seen[j]);
+                }
+            }
+        }
+    }
+
+    // relative position buckets are filled by cell, so their columns cannot be positions
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.n_rel_attn_bkts = 32;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        const auto choose = [](llama_seq_id, llama_pos pos, void *) -> int32_t { return pos; };
+        GGML_ASSERT( kv.set_cell_callback(choose, nullptr, false));
+        GGML_ASSERT(!kv.set_cell_callback(choose, nullptr, true));
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they

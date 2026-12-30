@@ -93,6 +93,10 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
     bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
 
+    // refused with an indexer: its cache places its cells itself
+    bool set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) override;
+    bool seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) override;
+
     // all three caches' cells, plus the pool layout and the stale positions that decide what the next ubatch re-pools
     llama_memory_cells_t cells_snapshot(llama_seq_id seq_id) const override;
     void cells_restore(llama_seq_id seq_id, const llama_memory_cells_i * snap) override;

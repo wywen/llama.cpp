@@ -79,6 +79,9 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
     bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
 
+    bool set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) override;
+    bool seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) override;
+
     llama_memory_swa_placement swa_placement(llama_seq_id seq_id) const override;
 
     llama_memory_cells_t cells_snapshot(llama_seq_id seq_id) const override;

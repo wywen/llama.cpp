@@ -400,6 +400,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     set_tests_properties(test-swa-ring-placement PROPERTIES FIXTURES_REQUIRED generate-models)
 
+    # Test that sequences in cells the caller chooses compute what each computes alone, using the generated dummy models
+    llama_build(test-chosen-cells.cpp)
+    llama_test(
+        test-chosen-cells
+        LABEL main
+        ARGS --models "${MODEL_DIR}"
+    )
+    set_tests_properties(test-chosen-cells PROPERTIES FIXTURES_REQUIRED generate-models)
+
 endif()
 
 llama_build(test-fusion.cpp)

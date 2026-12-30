@@ -973,6 +973,115 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     return cells.seq_pos_max(seq_id);
 }
 
+bool llama_kv_cache::takes_chosen_cells() const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    return !other && n_stream == 1;
+}
+
+bool llama_kv_cache::set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) {
+    if (!takes_chosen_cells()) {
+        return false;
+    }
+
+    // the relative position buckets of a graph's columns are filled by cell
+    if (cb && columns_by_pos && hparams.n_rel_attn_bkts > 0) {
+        return false;
+    }
+
+    cb_cell      = cb;
+    cb_cell_data = user_data;
+
+    this->columns_by_pos = cb && columns_by_pos;
+
+    return true;
+}
+
+bool llama_kv_cache::can_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * idxs, const llama_token * tokens, size_t n) const {
+    if (!takes_chosen_cells() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || p0 < 0) {
+        return false;
+    }
+
+    if (n > 0 && !tokens && has_cell_ext()) {
+        return false;
+    }
+
+    const auto & cells = v_cells[0];
+
+    // a cell stated anew would lose the shift its data still waits for
+    if (cells.get_has_shift()) {
+        return false;
+    }
+
+    std::vector<bool> taken(cells.size(), false);
+
+    for (size_t i = 0; i < n; ++i) {
+        if (idxs[i] < 0 || (uint32_t) idxs[i] >= cells.size() || taken[idxs[i]]) {
+            return false;
+        }
+
+        const uint32_t idx = idxs[i];
+
+        taken[idx] = true;
+
+        if (cells.is_empty(idx)) {
+            continue;
+        }
+
+        const llama_pos pos = p0 + (llama_pos) i;
+
+        if (cells.pos_get(idx) != pos) {
+            return false;
+        }
+
+        if (has_cell_ext()) {
+            const auto & ext = cells.ext_get(idx);
+
+            if (ext.tok != tokens[i] || (hparams.n_pos_per_embd() > 1 && (ext.x != pos || ext.y != pos))) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+bool llama_kv_cache::seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * idxs, const llama_token * tokens, size_t n) {
+    if (!can_set_cells(seq_id, p0, idxs, tokens, n)) {
+        return false;
+    }
+
+    if (n == 0) {
+        return true;
+    }
+
+    auto & cells = v_cells[0];
+
+    cells.seq_rm(seq_id, p0, p0 + (llama_pos) n);
+
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t idx = idxs[i];
+
+        if (cells.is_empty(idx)) {
+            cells.pos_set(idx, p0 + (llama_pos) i);
+
+            if (has_cell_ext()) {
+                llama_kv_cell_ext ext;
+                ext.tok = tokens[i];
+                if (hparams.n_pos_per_embd() > 1) {
+                    // the position of a text token, see llama_batch_allocr
+                    ext.x = p0 + (llama_pos) i;
+                    ext.y = p0 + (llama_pos) i;
+                }
+                cells.ext_set(idx, ext);
+            }
+        }
+
+        cells.seq_add(idx, seq_id);
+    }
+
+    return true;
+}
+
 bool llama_kv_cache::seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -1319,6 +1428,14 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             return { };
         }
 
+        if (cb_cell) {
+            if (!find_slot_chosen(ubatch, cont, res.idxs[s])) {
+                return { };
+            }
+
+            continue;
+        }
+
         if (by_position && pos_placement && pos_placement_holds(seq_to_stream[seq_id])) {
             if (!find_slot_by_position(ubatch, s, n_tokens, cont, res.idxs[s])) {
                 return { };
@@ -1482,6 +1599,36 @@ bool llama_kv_cache::find_slot_by_position(const llama_ubatch & ubatch, uint32_t
     return true;
 }
 
+bool llama_kv_cache::find_slot_chosen(const llama_ubatch & ubatch, bool cont, slot_info::idx_vec_t & idxs) const {
+    const auto & cells = v_cells[0];
+
+    if (columns_by_pos && ubatch.n_seqs_unq != 1) {
+        return false;
+    }
+
+    std::vector<bool> taken(cells.size(), false);
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const int32_t idx = ubatch.n_seq_id[i] == 1 ? cb_cell(ubatch.seq_id[i][0], ubatch.pos[i], cb_cell_data) : -1;
+
+        // by position, a mask has at most as many columns as the cache has cells
+        const bool has_column = !columns_by_pos || (uint32_t) ubatch.pos[i] < cells.size();
+
+        const bool can_use = has_column && idx >= 0 && (uint32_t) idx < cells.size() && !taken[idx] && cells.is_empty(idx) &&
+            (!cont || i == 0 || (uint32_t) idx == idxs[0] + i);
+
+        if (!can_use) {
+            LLAMA_LOG_DEBUG("%s: position %d of sequence %d cannot take cell %d\n", __func__, ubatch.pos[i], ubatch.seq_id[i][0], idx);
+            return false;
+        }
+
+        taken[idx] = true;
+        idxs.push_back(idx);
+    }
+
+    return true;
+}
+
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -1605,6 +1752,10 @@ uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
 }
 
+bool llama_kv_cache::get_columns_by_pos() const {
+    return columns_by_pos;
+}
+
 bool llama_kv_cache::get_has_shift() const {
     bool result = false;
 
@@ -1668,6 +1819,12 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
     const uint32_t n_pad = 256;
+
+    if (columns_by_pos) {
+        const llama_pos p_max = v_cells[0].pos_get(sinfo.idxs[0].back());
+
+        return std::min(get_size(), std::max(n_pad, GGML_PAD((uint32_t) p_max + 1, n_pad)));
+    }
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -1742,7 +1899,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 }
 
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
-    if (n_stream != 1) {
+    if (n_stream != 1 || columns_by_pos) {
         return 0;
     }
 
@@ -2299,6 +2456,24 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
         }
 
+        std::vector<int32_t> cell_of_pos;
+        if (columns_by_pos) {
+            GGML_ASSERT(!rows && n_stream == 1);
+
+            cell_of_pos.resize(n_kv);
+            for (int64_t p = 0; p < n_kv; ++p) {
+                const int32_t idx = cb_cell(ubatch->seq_id[0][0], p, cb_cell_data);
+
+                // the padding goes past the sequence, where the caller may have no cell
+                const bool holds_p = idx >= 0 && (uint32_t) idx < v_cells[0].size() &&
+                    !v_cells[0].is_empty(idx) && v_cells[0].pos_get(idx) == p;
+
+                cell_of_pos[p] = holds_p ? idx : -1;
+            }
+
+            rows = cell_of_pos.data();
+        }
+
         GGML_ASSERT(n_tokens%n_stream == 0);
 
         // n_tps == n_tokens_per_stream
@@ -2834,6 +3009,11 @@ const slot_info_vec_t *   sinfos_in) {
 
     if (layers_without_data) {
         throw std::runtime_error("the K/V of some layers have no data, so the state cannot hold them");
+    }
+
+    // the state does not say which cells its caller chose
+    if (cb_cell) {
+        throw std::runtime_error("a KV cache whose caller chooses the cells cannot restore a state");
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
@@ -3507,7 +3687,7 @@ llama_kv_cache_context::llama_kv_cache_context(
     n_kv = std::min(kv->get_size(), n_cells);
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
-    n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+    n_kv_rows = kv->get_n_stream() == 1 && !kv->get_columns_by_pos() ? n_kv : 0;
 
     const uint32_t n_stream = kv->get_n_stream();
 

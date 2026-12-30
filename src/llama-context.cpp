@@ -425,6 +425,13 @@ llama_memory_cparams llama_cparams_memory_shape(const llama_model & model, const
         }
     }
 
+    if (params.n_kv_cells > 0) {
+        cparams.n_kv_cells = GGML_PAD(params.n_kv_cells, 256);
+        if (cparams.n_kv_cells < cparams.n_ctx_seq) {
+            throw std::runtime_error("n_kv_cells must be >= n_ctx per sequence");
+        }
+    }
+
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
         throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
@@ -457,7 +464,27 @@ llama_memory_i * llama_context_create_memory(
         /*.layer_name_base   =*/ cparams.layer_name_base,
     });
 
-    return model.create_memory(params_mem, cparams);
+    llama_memory_cparams cparams_mem = cparams;
+    if (cparams.n_kv_cells > 0) {
+        // a memory sizes its attention caches by the context of one sequence
+        cparams_mem.n_ctx_seq = cparams.n_kv_cells;
+    }
+
+    return model.create_memory(params_mem, cparams_mem);
+}
+
+// the memory of a worst-case graph: full caches, or as many of their cells as a graph attends to
+static llama_memory_context_ptr llama_memory_init_worst_case(llama_memory_i & memory, const llama_memory_cparams & cparams) {
+    if (cparams.n_kv_cells == 0) {
+        return memory.init_full();
+    }
+
+    auto mctx = memory.init_full_extent(cparams.n_ctx_seq);
+    if (!mctx) {
+        throw std::runtime_error("n_kv_cells is not supported by the memory of this model");
+    }
+
+    return mctx;
 }
 
 llama_context::llama_context(
@@ -1300,7 +1327,7 @@ void llama_context::sched_reserve() {
     llama_memory_context_ptr mctx;
     if (memory) {
         LLAMA_LOG_DEBUG("%s: reserving full memory module\n", __func__);
-        mctx = memory->init_full();
+        mctx = llama_memory_init_worst_case(*memory, cparams);
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory module");
         }
@@ -1321,7 +1348,7 @@ void llama_context::sched_reserve() {
         mctx.reset();
         memory.reset();
         memory.reset(llama_context_create_memory(model, params_mem, cparams));
-        mctx = memory->init_full();
+        mctx = llama_memory_init_worst_case(*memory, cparams);
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory module");
         }
@@ -1603,7 +1630,7 @@ bool llama_context::memory_update(bool optimize) {
 
     // if the memory module did any computation, we have to reserve a new worst-case graph
     {
-        const auto mctx = memory->init_full();
+        const auto mctx = llama_memory_init_worst_case(*memory, cparams);
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory context");
         }
@@ -5546,6 +5573,7 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.layer_name_base             =*/ 0,
+        /*.n_kv_cells                  =*/ 0,
         /*.fixed_output_graph          =*/ false,
     };
 
@@ -5876,7 +5904,7 @@ struct ggml_cgraph * llama_graph_reserve(
     auto memory = ctx->get_memory();
     llama_memory_context_ptr mctx;
     if (memory) {
-        mctx = memory->init_full();
+        mctx = llama_memory_init_worst_case(*memory, ctx->get_cparams());
     }
     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
 }
@@ -6024,6 +6052,24 @@ llama_pos llama_memory_seq_pos_max(
     }
 
     return mem->seq_pos_max(seq_id);
+}
+
+bool llama_memory_set_cell_callback(
+        llama_memory_t mem,
+        llama_memory_cell_callback cb,
+        void * user_data,
+        bool columns_by_pos) {
+    return mem && mem->set_cell_callback(cb, user_data, columns_by_pos);
+}
+
+bool llama_memory_seq_set_cells(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos p0,
+         const int32_t * cells,
+     const llama_token * tokens,
+                size_t   n) {
+    return mem && mem->seq_set_cells(seq_id, p0, cells, tokens, n);
 }
 
 llama_memory_swa_placement llama_memory_seq_swa_placement(
@@ -6308,7 +6354,7 @@ struct ggml_cgraph * llama_graph_reserve_widest(struct llama_context * ctx) {
     auto memory = ctx->get_memory();
     llama_memory_context_ptr mctx;
     if (memory) {
-        mctx = memory->init_full();
+        mctx = llama_memory_init_worst_case(*memory, ctx->get_cparams());
     }
     return ctx->graph_reserve_widest(mctx.get());
 }
@@ -6329,7 +6375,7 @@ struct ggml_cgraph * llama_graph_reserve_embd(
     auto memory = ctx->get_memory();
     llama_memory_context_ptr mctx;
     if (memory) {
-        mctx = memory->init_full();
+        mctx = llama_memory_init_worst_case(*memory, ctx->get_cparams());
     }
     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get(), false, nullptr, true);
 }
