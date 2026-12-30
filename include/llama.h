@@ -560,6 +560,11 @@ extern "C" {
         // number them past its target's in one namespace; 0 = the model's own numbers [EXPERIMENTAL]
         uint32_t layer_name_base;
 
+        // cells of each attention KV cache of the context, for a caller that chooses the cells of its sequences
+        // (see llama_memory_set_cell_callback) and keeps more of them than one sequence has positions
+        // 0 = n_ctx per sequence, at least that otherwise; a graph still attends at most n_ctx per sequence [EXPERIMENTAL]
+        uint32_t n_kv_cells;
+
         // DeepSeek V4.1 only: build the same nodes whichever tokens of a ubatch output, so that a caller that plans a
         // context's graphs ahead has planned every one it runs. Its graph otherwise drops the rows, and with no output
         // the layers, that no output token depends on. No other model reads this [EXPERIMENTAL]
