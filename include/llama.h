@@ -1034,6 +1034,35 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Chooses the cell that position pos of sequence seq_id is written to; a negative cell refuses the batch.
+    typedef int32_t (*llama_memory_cell_callback)(llama_seq_id seq_id, llama_pos pos, void * user_data);
+
+    // Has the caller choose the cell of every token, in place of the search for free cells; NULL restores the search.
+    // Called for each token of a ubatch before its graph is built, possibly more than once, so it must answer from its
+    // arguments and state that a decode does not change. A decode fails (llama_decode returns 1) and changes no cell
+    // when a chosen cell is out of range, in use, or chosen twice in a ubatch, or a token is in several sequences.
+    //
+    // Returns false, and changes nothing, unless the memory has an attention KV cache with one stream for all sequences
+    // (kv_unified, or n_seq_max == 1) and a cell for every position (for a sliding window: swa_full).
+    LLAMA_API bool llama_memory_set_cell_callback(
+            llama_memory_t mem,
+            llama_memory_cell_callback cb,
+            void * user_data);
+
+    // States that positions [p0, p0 + n) of the sequence are in the given cells, whose data the caller put there, and in
+    // no others. An empty cell takes the position and token; a cell in use must hold that position and, where tokens are
+    // recorded, that token, and the sequence joins the others in it. tokens may be NULL where none are recorded.
+    // The positions are those of text tokens. Recurrent state is left as it is: a caller moves it with
+    // llama_state_seq_get_data_ext and llama_state_seq_set_data_ext (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY).
+    // Returns false, and changes nothing, when a cell does not fit or for a memory the callback above is refused for.
+    LLAMA_API bool llama_memory_seq_set_cells(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos p0,
+             const int32_t * cells,
+         const llama_token * tokens,
+                    size_t   n);
+
     // Snapshot and restore the cell metadata of a sequence (positions, sequence membership, search cursor), not the
     // cell data, so that the same ubatches can be submitted again and placed identically, e.g. to compute different
     // layers of the graph in several passes. Removing the positions is not enough: a sliding-window cache reuses the

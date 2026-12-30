@@ -328,6 +328,14 @@ bool llama_memory_hybrid_idx::seq_tok_set(llama_seq_id seq_id, llama_pos pos, ll
     return true;
 }
 
+bool llama_memory_hybrid_idx::set_cell_callback(llama_memory_cell_callback cb, void * user_data) {
+    return !mem_idx && llama_memory_hybrid::set_cell_callback(cb, user_data);
+}
+
+bool llama_memory_hybrid_idx::seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) {
+    return !mem_idx && llama_memory_hybrid::seq_set_cells(seq_id, p0, cells, tokens, n);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
 

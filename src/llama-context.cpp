@@ -6026,6 +6026,23 @@ llama_pos llama_memory_seq_pos_max(
     return mem->seq_pos_max(seq_id);
 }
 
+bool llama_memory_set_cell_callback(
+        llama_memory_t mem,
+        llama_memory_cell_callback cb,
+        void * user_data) {
+    return mem && mem->set_cell_callback(cb, user_data);
+}
+
+bool llama_memory_seq_set_cells(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos p0,
+         const int32_t * cells,
+     const llama_token * tokens,
+                size_t   n) {
+    return mem && mem->seq_set_cells(seq_id, p0, cells, tokens, n);
+}
+
 llama_memory_swa_placement llama_memory_seq_swa_placement(
         llama_memory_t mem,
           llama_seq_id seq_id) {
