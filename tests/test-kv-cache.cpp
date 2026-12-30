@@ -1,8 +1,10 @@
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -292,6 +294,29 @@ int main() {
         GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 3);
         GGML_ASSERT(add(0, 4, 1) == std::vector<uint32_t>({ 4 }));
 
+        // a state does not say which cells were chosen, so it is refused before anything is read or removed
+        {
+            struct : llama_io_read_i {
+                void   read(void *, size_t) override { GGML_ABORT("read of a refused state"); }
+                void   read_tensor(ggml_tensor *, size_t, size_t) override { GGML_ABORT("read of a refused state"); }
+                size_t n_bytes() override { return 0; }
+            } io;
+            for (const llama_seq_id seq_id : { -1, 0 }) {
+                bool refused = false;
+                try {
+                    kv.state_read(io, seq_id, 0);
+                } catch (const std::runtime_error &) {
+                    refused = true;
+                }
+                GGML_ASSERT(refused && kv.seq_pos_max(0) == 4);
+            }
+        }
+
+        // cells whose data waits for a shift are not stated anew
+        kv.seq_add(0, 0, -1, 1);
+        GGML_ASSERT(kv.get_has_shift());
+        GGML_ASSERT(!kv.seq_set_cells(0, 1, shared.data(), tokens.data(), n_chunk));
+
         // without a callback the cache searches again
         GGML_ASSERT(kv.set_cell_callback(nullptr, nullptr, false));
         GGML_ASSERT(add(2, 2, 1).size() == 1);
@@ -311,9 +336,9 @@ int main() {
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true, 1024, 2,
                 n_swa, n_swa ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
 
-        // positions 0..3 are at cells 900..903 and 4..7 at 40..43
+        // positions 0..3 are at cells 900..903 and 4..7 at 40..43; the others are at empty cells and past the end
         const auto choose = [](llama_seq_id, llama_pos pos, void *) -> int32_t {
-            return pos < 4 ? 900 + pos : pos < 8 ? 36 + pos : -1;
+            return pos >= 4 && pos < 8 ? 36 + pos : pos >= 1024 ? pos - 1024 : 900 + pos;
         };
 
         std::vector<llama_token>    token(6, 1);
@@ -346,6 +371,18 @@ int main() {
             const uint32_t n_kv = kv.get_n_kv(sinfo);
             GGML_ASSERT(n_kv == (by_pos ? 256 : 1024));
 
+            // a reserved graph has the layout of a decode's
+            GGML_ASSERT((llama_kv_cache_context(&kv).get_n_kv_rows() == 0) == by_pos);
+
+            // a position past the last column is refused, though it has a cell
+            for (llama_pos & p : pos) {
+                p += 1024;
+            }
+            GGML_ASSERT(kv.find_slot(ubatch, false).empty() == by_pos);
+            for (llama_pos & p : pos) {
+                p -= 1024;
+            }
+
             ggml_context_ptr ctx(ggml_init({ 1024*1024, nullptr, false }));
             ggml_backend_buffer_ptr buf(ggml_backend_cpu_buffer_from_ptr(ggml_get_mem_buffer(ctx.get()), ggml_get_mem_size(ctx.get())));
             llm_attn_mask mask;
@@ -364,6 +401,20 @@ int main() {
                 }
             }
         }
+    }
+
+    // relative position buckets are filled by cell, so their columns cannot be positions
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.n_rel_attn_bkts = 32;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        const auto choose = [](llama_seq_id, llama_pos pos, void *) -> int32_t { return pos; };
+        GGML_ASSERT( kv.set_cell_callback(choose, nullptr, false));
+        GGML_ASSERT(!kv.set_cell_callback(choose, nullptr, true));
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they

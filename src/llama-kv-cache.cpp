@@ -983,6 +983,11 @@ bool llama_kv_cache::set_cell_callback(llama_memory_cell_callback cb, void * use
         return false;
     }
 
+    // the relative position buckets of a graph's columns are filled by cell
+    if (cb && columns_by_pos && hparams.n_rel_attn_bkts > 0) {
+        return false;
+    }
+
     cb_cell      = cb;
     cb_cell_data = user_data;
 
@@ -1001,6 +1006,11 @@ bool llama_kv_cache::can_set_cells(llama_seq_id seq_id, llama_pos p0, const int3
     }
 
     const auto & cells = v_cells[0];
+
+    // a cell stated anew would lose the shift its data still waits for
+    if (cells.get_has_shift()) {
+        return false;
+    }
 
     std::vector<bool> taken(cells.size(), false);
 
@@ -1601,7 +1611,10 @@ bool llama_kv_cache::find_slot_chosen(const llama_ubatch & ubatch, bool cont, sl
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         const int32_t idx = ubatch.n_seq_id[i] == 1 ? cb_cell(ubatch.seq_id[i][0], ubatch.pos[i], cb_cell_data) : -1;
 
-        const bool can_use = idx >= 0 && (uint32_t) idx < cells.size() && !taken[idx] && cells.is_empty(idx) &&
+        // by position, a mask has at most as many columns as the cache has cells
+        const bool has_column = !columns_by_pos || (uint32_t) ubatch.pos[i] < cells.size();
+
+        const bool can_use = has_column && idx >= 0 && (uint32_t) idx < cells.size() && !taken[idx] && cells.is_empty(idx) &&
             (!cont || i == 0 || (uint32_t) idx == idxs[0] + i);
 
         if (!can_use) {
@@ -1737,6 +1750,10 @@ uint32_t llama_kv_cache::get_n_seq_max() const {
 
 uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
+}
+
+bool llama_kv_cache::get_columns_by_pos() const {
+    return columns_by_pos;
 }
 
 bool llama_kv_cache::get_has_shift() const {
@@ -2445,7 +2462,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
             cell_of_pos.resize(n_kv);
             for (int64_t p = 0; p < n_kv; ++p) {
-                cell_of_pos[p] = cb_cell(ubatch->seq_id[0][0], p, cb_cell_data);
+                const int32_t idx = cb_cell(ubatch->seq_id[0][0], p, cb_cell_data);
+
+                // the padding goes past the sequence, where the caller may have no cell
+                const bool holds_p = idx >= 0 && (uint32_t) idx < v_cells[0].size() &&
+                    !v_cells[0].is_empty(idx) && v_cells[0].pos_get(idx) == p;
+
+                cell_of_pos[p] = holds_p ? idx : -1;
             }
 
             rows = cell_of_pos.data();
@@ -2986,6 +3009,11 @@ const slot_info_vec_t *   sinfos_in) {
 
     if (layers_without_data) {
         throw std::runtime_error("the K/V of some layers have no data, so the state cannot hold them");
+    }
+
+    // the state does not say which cells its caller chose
+    if (cb_cell) {
+        throw std::runtime_error("a KV cache whose caller chooses the cells cannot restore a state");
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
@@ -3659,7 +3687,7 @@ llama_kv_cache_context::llama_kv_cache_context(
     n_kv = std::min(kv->get_size(), n_cells);
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
-    n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+    n_kv_rows = kv->get_n_stream() == 1 && !kv->get_columns_by_pos() ? n_kv : 0;
 
     const uint32_t n_stream = kv->get_n_stream();
 

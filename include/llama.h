@@ -562,7 +562,9 @@ extern "C" {
 
         // cells of each attention KV cache of the context, for a caller that chooses the cells of its sequences
         // (see llama_memory_set_cell_callback) and keeps more of them than one sequence has positions
-        // 0 = n_ctx per sequence, at least that otherwise; a graph still attends at most n_ctx per sequence [EXPERIMENTAL]
+        // 0 = n_ctx per sequence, at least that otherwise. Worst-case graphs are reserved for n_ctx per sequence, which
+        // graphs with columns_by_pos stay within; others attend up to the highest cell in use, and may be reserved anew
+        // [EXPERIMENTAL]
         uint32_t n_kv_cells;
 
         // DeepSeek V4.1 only: build the same nodes whichever tokens of a ubatch output, so that a caller that plans a
@@ -1046,11 +1048,15 @@ extern "C" {
     // Called for each token of a ubatch before its graph is built, possibly more than once, so it must answer from its
     // arguments and state that a decode does not change. A decode fails (llama_decode returns 1) and changes no cell
     // when a chosen cell is out of range, in use, or chosen twice in a ubatch, or a token is in several sequences.
+    // Where n_kv_cells is more than n_ctx per sequence, the callback refuses the positions past n_ctx.
+    // Loading a KV state fails while a callback is set, since a state does not say which cells were chosen.
     //
     // With columns_by_pos, column j of a graph's attention mask is the cell of position j of the ubatch's sequence, and
     // the graph has as many columns as the sequence has positions, whatever cells other sequences use. Column j of the
     // graph's K and V views is still cell j: a caller sets this only if it rewrites each graph to read K and V by
-    // position. A ubatch then has one sequence, and the callback is also called when a graph's inputs are set.
+    // position. A ubatch then has one sequence, and the callback is also called when a graph's inputs are set. Change
+    // columns_by_pos only before the first decode: a graph built before the change may be used again.
+    // It is refused for a model with relative position buckets.
     //
     // Returns false, and changes nothing, unless the memory has an attention KV cache with one stream for all sequences
     // (kv_unified, or n_seq_max == 1) and a cell for every position (for a sliding window: swa_full).
@@ -1065,7 +1071,8 @@ extern "C" {
     // recorded, that token, and the sequence joins the others in it. tokens may be NULL where none are recorded.
     // The positions are those of text tokens. Recurrent state is left as it is: a caller moves it with
     // llama_state_seq_get_data_ext and llama_state_seq_set_data_ext (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY).
-    // Returns false, and changes nothing, when a cell does not fit or for a memory the callback above is refused for.
+    // Returns false, and changes nothing, when a cell does not fit, while a position shift waits to be applied, or for a
+    // memory the callback above is refused for.
     LLAMA_API bool llama_memory_seq_set_cells(
             llama_memory_t mem,
               llama_seq_id seq_id,

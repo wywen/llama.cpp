@@ -210,6 +210,9 @@ public:
 
     bool get_has_shift() const;
 
+    // the columns of a graph's mask are positions, see llama_memory_set_cell_callback
+    bool get_columns_by_pos() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
