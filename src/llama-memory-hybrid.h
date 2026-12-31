@@ -83,7 +83,7 @@ public:
     bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
 
     // the cells are the attention part's, the recurrent part is left as it is
-    bool set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) override;
+    bool set_cell_callback(llama_memory_cell_callback cb, void * user_data) override;
     bool seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) override;
 
     // the attention part is scoped like llama_kv_cache (the stream of seq_id), the recurrent part covers every sequence

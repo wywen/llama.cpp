@@ -198,8 +198,8 @@ bool llama_memory_hybrid::seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_
     return mem_attn->seq_tok_set(seq_id, pos, tok);
 }
 
-bool llama_memory_hybrid::set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) {
-    return mem_attn->set_cell_callback(cb, user_data, columns_by_pos);
+bool llama_memory_hybrid::set_cell_callback(llama_memory_cell_callback cb, void * user_data) {
+    return mem_attn->set_cell_callback(cb, user_data);
 }
 
 bool llama_memory_hybrid::seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) {
