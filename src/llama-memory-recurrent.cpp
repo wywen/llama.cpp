@@ -344,6 +344,39 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
     }
 }
 
+bool llama_memory_recurrent::seq_set_state(llama_seq_id seq_id, llama_pos pos) {
+    if (n_rs_seq != 0 || seq_id < 0 || (uint32_t) seq_id >= size || pos < 0) {
+        return false;
+    }
+
+    auto & cell = cells[seq_id];
+    if (cell.seq_id.size() > (cell.has_seq_id(seq_id) ? 1 : 0)) {
+        return false;
+    }
+
+    // the sequence leaves the cell its state was in
+    if (cell.tail >= 0 && cell.tail != seq_id) {
+        auto & old = cells[cell.tail];
+        old.seq_id.erase(seq_id);
+        if (old.is_empty()) {
+            old.pos = -1;
+            old.src = -1;
+            used--;
+        }
+    }
+
+    if (cell.is_empty()) {
+        used++;
+    }
+    cell.seq_id.insert(seq_id);
+    cell.tail   = seq_id;
+    cell.pos    = pos;
+    cell.src    = seq_id;
+    cell.rs_max = 0;
+
+    return true;
+}
+
 void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     uint32_t new_head = size;
 

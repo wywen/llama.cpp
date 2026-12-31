@@ -6072,6 +6072,13 @@ bool llama_memory_seq_set_cells(
     return mem && mem->seq_set_cells(seq_id, p0, cells, tokens, n);
 }
 
+bool llama_memory_seq_set_state(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos pos) {
+    return mem && mem->seq_set_state(seq_id, pos);
+}
+
 llama_memory_swa_placement llama_memory_seq_swa_placement(
         llama_memory_t mem,
           llama_seq_id seq_id) {

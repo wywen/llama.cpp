@@ -59,6 +59,7 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
     bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
+    bool seq_set_state(llama_seq_id seq_id, llama_pos pos) override;
 
     // the cells are shared by every sequence, so the snapshot covers the whole memory; seq_id is only range-checked
     llama_memory_cells_t cells_snapshot(llama_seq_id seq_id) const override;
