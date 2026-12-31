@@ -1081,9 +1081,10 @@ extern "C" {
     // memory's state tensors, where the caller put it. No data is moved or cleared: the next batch of the sequence goes on
     // from that row, and stores the state after it there. Sequences of one batch keep their rows where those follow each
     // other in the order the batch names the sequences first; llama moves the states of others.
+    // A position of -1 states that the sequence has no token yet: its first batch clears the row and starts in it.
     // The attention cells are left as they are, see llama_memory_seq_set_cells.
     // Returns false, and changes nothing, for a memory without recurrent state or with rollback (n_rs_seq > 0), for a
-    // negative position, or when there is no such row or it holds the state of another sequence.
+    // position below -1, or when there is no such row or it holds the state of another sequence.
     LLAMA_API bool llama_memory_seq_set_state(
             llama_memory_t mem,
               llama_seq_id seq_id,

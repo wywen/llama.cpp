@@ -345,7 +345,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 }
 
 bool llama_memory_recurrent::seq_set_state(llama_seq_id seq_id, uint32_t row, llama_pos pos) {
-    if (n_rs_seq != 0 || seq_id < 0 || (uint32_t) seq_id >= n_seq_max || row >= size || pos < 0) {
+    if (n_rs_seq != 0 || seq_id < 0 || (uint32_t) seq_id >= n_seq_max || row >= size || pos < -1) {
         return false;
     }
 
@@ -372,7 +372,7 @@ bool llama_memory_recurrent::seq_set_state(llama_seq_id seq_id, uint32_t row, ll
     tail = row;
     cell.seq_id.insert(seq_id);
     cell.pos    = pos;
-    cell.src    = row;
+    cell.src    = pos < 0 ? -1 : (int32_t) row;
     cell.rs_max = 0;
 
     return true;

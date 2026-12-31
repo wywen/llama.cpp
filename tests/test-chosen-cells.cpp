@@ -135,7 +135,7 @@ static bool set_sequences(llama_context * ctx, const chunk_lists & chunks, const
         }
     }
     return !llama_memory_seq_set_state(mem, 0, state_rows[1], 0) && !llama_memory_seq_set_state(mem, 0, 5, 0) &&
-           !llama_memory_seq_set_state(mem, 4, 0, 0) && !llama_memory_seq_set_state(mem, 0, state_rows[0], -1);
+           !llama_memory_seq_set_state(mem, 4, 0, 0) && !llama_memory_seq_set_state(mem, 0, state_rows[0], -2);
 }
 
 enum class result { ok, skipped, failed };
@@ -167,6 +167,18 @@ static result test_model(const std::string & path) {
     chunk_lists chunks = { { 9, 2, 27 }, { 9, 22, 0 } };
     if (pool && llama_memory_set_cell_callback(llama_get_memory(pool), choose, &chunks)) {
         res = result::ok;
+
+        // the first sequence starts in a row of the caller's, over the state of other tokens
+        if (llama_model_is_hybrid(model)) {
+            std::vector<float> ignored;
+            if (!llama_memory_seq_set_state(llama_get_memory(pool), 0, 4, -1) || !decode(pool, 0, tokens[1], 0, 7, ignored)) {
+                res = result::failed;
+            }
+            llama_memory_clear(llama_get_memory(pool), false);
+            if (!llama_memory_seq_set_state(llama_get_memory(pool), 0, 4, -1)) {
+                res = result::failed;
+            }
+        }
 
         std::vector<std::vector<float>> together(2);
         llama_pos p = 0;
