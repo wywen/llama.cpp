@@ -176,7 +176,7 @@ struct llama_memory_i {
     virtual bool seq_set_cells(llama_seq_id /*seq_id*/, llama_pos /*p0*/, const int32_t * /*cells*/, const llama_token * /*tokens*/, size_t /*n*/) { return false; }
 
     // see llama_memory_seq_set_state
-    virtual bool seq_set_state(llama_seq_id /*seq_id*/, llama_pos /*pos*/) { return false; }
+    virtual bool seq_set_state(llama_seq_id /*seq_id*/, uint32_t /*row*/, llama_pos /*pos*/) { return false; }
 
     // see llama_memory_seq_swa_placement; all zero for a memory without a sliding-window cache
     virtual llama_memory_swa_placement swa_placement(llama_seq_id /*seq_id*/) const { return {}; }

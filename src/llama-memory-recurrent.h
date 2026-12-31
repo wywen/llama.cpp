@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <vector>
@@ -59,7 +60,7 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
     bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
-    bool seq_set_state(llama_seq_id seq_id, llama_pos pos) override;
+    bool seq_set_state(llama_seq_id seq_id, uint32_t row, llama_pos pos) override;
 
     // the cells are shared by every sequence, so the snapshot covers the whole memory; seq_id is only range-checked
     llama_memory_cells_t cells_snapshot(llama_seq_id seq_id) const override;
@@ -99,6 +100,9 @@ public:
     bool rs_replay = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
+
+    // the most cells a batch computes the states of
+    uint32_t get_n_batch_cells() const { return std::min(size, std::max(1u, n_seq_max)); }
 
     // computed before each graph build
     uint32_t n = 0;

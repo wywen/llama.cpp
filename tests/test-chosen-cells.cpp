@@ -30,6 +30,7 @@ static llama_context * make_ctx(llama_model * model, uint32_t n_seq_max, uint32_
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = 512;
     cparams.n_kv_cells      = n_kv_cells;
+    cparams.n_rs_cells      = n_seq_max + 1;
     cparams.n_batch         = 64;
     cparams.n_ubatch        = 64;
     cparams.n_seq_max       = n_seq_max;
@@ -74,11 +75,45 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
     return a.size() == b.size() && ref > 0.0 ? err/ref : INFINITY;
 }
 
-// copies the recurrent state of sequence 0 to sequence 1
-static bool copy_recurrent_state(llama_context * ctx) {
+// the rows the states of the two sequences are put in: next to each other, the second sequence first
+static constexpr uint32_t state_rows[2] = { 3, 2 };
+
+// puts the recurrent state of sequence 0, which has n_past tokens, in the rows of both sequences
+static bool place_recurrent_states(llama_context * ctx, llama_pos n_past) {
     std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-    return llama_state_seq_get_data_ext(ctx, state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == state.size() &&
-           llama_state_seq_set_data_ext(ctx, state.data(), state.size(), 1, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+    if (llama_state_seq_get_data_ext(ctx, state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != state.size()) {
+        return false;
+    }
+    // a state is loaded in the first free row
+    llama_memory_t mem = llama_get_memory(ctx);
+    llama_memory_clear(mem, false);
+    bool ok = llama_memory_seq_set_state(mem, 2, 0, n_past - 1) && llama_memory_seq_set_state(mem, 3, 1, n_past - 1);
+    for (const llama_seq_id s : { 1, 0 }) {
+        ok = ok && llama_state_seq_set_data_ext(ctx, state.data(), state.size(), s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+    }
+    return ok;
+}
+
+// decodes the token at position p of both sequences in one batch, the second sequence first
+static bool decode_both(llama_context * ctx, const std::vector<std::vector<llama_token>> & tokens, llama_pos p,
+        std::vector<std::vector<float>> & out) {
+    llama_batch batch = llama_batch_init(2, 0, 1);
+    batch.n_tokens = 2;
+    for (int i = 0; i < 2; ++i) {
+        batch.token[i]     = tokens[1 - i][p];
+        batch.pos[i]       = p;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = 1 - i;
+        batch.logits[i]    = true;
+    }
+    const bool ok = llama_decode(ctx, batch) == 0;
+    llama_batch_free(batch);
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    for (int i = 0; ok && i < 2; ++i) {
+        const float * logits = llama_get_logits_ith(ctx, i);
+        out[1 - i].insert(out[1 - i].end(), logits, logits + n_vocab);
+    }
+    return ok;
 }
 
 // has the memory forget its sequences, then states where the first n_past tokens and the state of each are
@@ -95,11 +130,12 @@ static bool set_sequences(llama_context * ctx, const chunk_lists & chunks, const
             return false;
         }
         const bool hybrid = llama_model_is_hybrid(llama_get_model(ctx));
-        if (llama_memory_seq_set_state(mem, s, n_past[s] - 1) != hybrid || llama_memory_seq_pos_max(mem, s) != n_past[s] - 1) {
+        if (llama_memory_seq_set_state(mem, s, state_rows[s], n_past[s] - 1) != hybrid || llama_memory_seq_pos_max(mem, s) != n_past[s] - 1) {
             return false;
         }
     }
-    return !llama_memory_seq_set_state(mem, (llama_seq_id) n_past.size(), 0) && !llama_memory_seq_set_state(mem, 0, -1);
+    return !llama_memory_seq_set_state(mem, 0, state_rows[1], 0) && !llama_memory_seq_set_state(mem, 0, 5, 0) &&
+           !llama_memory_seq_set_state(mem, 4, 0, 0) && !llama_memory_seq_set_state(mem, 0, state_rows[0], -1);
 }
 
 enum class result { ok, skipped, failed };
@@ -127,7 +163,7 @@ static result test_model(const std::string & path) {
     result res = result::skipped;
     double worst = 0.0;
 
-    llama_context * pool = make_ctx(model, 2, 1024);
+    llama_context * pool = make_ctx(model, 4, 1024);
     chunk_lists chunks = { { 9, 2, 27 }, { 9, 22, 0 } };
     if (pool && llama_memory_set_cell_callback(llama_get_memory(pool), choose, &chunks)) {
         res = result::ok;
@@ -135,14 +171,20 @@ static result test_model(const std::string & path) {
         std::vector<std::vector<float>> together(2);
         llama_pos p = 0;
         for (size_t i = 0; i < steps.size() && res == result::ok; ++i) {
+            if (i + 1 == steps.size()) {
+                if (!set_sequences(pool, chunks, tokens, { p, p }) || !decode_both(pool, tokens, p, together)) {
+                    res = result::failed;
+                }
+                break;
+            }
             for (llama_seq_id s = 0; s < 2; ++s) {
                 if (i == 0 && s == 1) {
                     std::vector<int32_t> cells(n_chunk);
                     for (int c = 0; c < n_chunk; ++c) {
                         cells[c] = 9*n_chunk + c;
                     }
-                    if (!llama_memory_seq_set_cells(llama_get_memory(pool), 1, 0, cells.data(), tokens[1].data(), n_chunk) ||
-                        (llama_model_is_hybrid(model) && !copy_recurrent_state(pool))) {
+                    if ((llama_model_is_hybrid(model) && !place_recurrent_states(pool, n_chunk)) ||
+                        !llama_memory_seq_set_cells(llama_get_memory(pool), 1, 0, cells.data(), tokens[1].data(), n_chunk)) {
                         res = result::failed;
                     }
                     together[1] = together[0];
