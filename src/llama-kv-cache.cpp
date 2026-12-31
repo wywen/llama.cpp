@@ -978,20 +978,13 @@ bool llama_kv_cache::takes_chosen_cells() const {
     return !other && n_stream == 1;
 }
 
-bool llama_kv_cache::set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) {
+bool llama_kv_cache::set_cell_callback(llama_memory_cell_callback cb, void * user_data) {
     if (!takes_chosen_cells()) {
-        return false;
-    }
-
-    // the relative position buckets of a graph's columns are filled by cell
-    if (cb && columns_by_pos && hparams.n_rel_attn_bkts > 0) {
         return false;
     }
 
     cb_cell      = cb;
     cb_cell_data = user_data;
-
-    this->columns_by_pos = cb && columns_by_pos;
 
     return true;
 }
@@ -1602,19 +1595,12 @@ bool llama_kv_cache::find_slot_by_position(const llama_ubatch & ubatch, uint32_t
 bool llama_kv_cache::find_slot_chosen(const llama_ubatch & ubatch, bool cont, slot_info::idx_vec_t & idxs) const {
     const auto & cells = v_cells[0];
 
-    if (columns_by_pos && ubatch.n_seqs_unq != 1) {
-        return false;
-    }
-
     std::vector<bool> taken(cells.size(), false);
 
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         const int32_t idx = ubatch.n_seq_id[i] == 1 ? cb_cell(ubatch.seq_id[i][0], ubatch.pos[i], cb_cell_data) : -1;
 
-        // by position, a mask has at most as many columns as the cache has cells
-        const bool has_column = !columns_by_pos || (uint32_t) ubatch.pos[i] < cells.size();
-
-        const bool can_use = has_column && idx >= 0 && (uint32_t) idx < cells.size() && !taken[idx] && cells.is_empty(idx) &&
+        const bool can_use = idx >= 0 && (uint32_t) idx < cells.size() && !taken[idx] && cells.is_empty(idx) &&
             (!cont || i == 0 || (uint32_t) idx == idxs[0] + i);
 
         if (!can_use) {
@@ -1752,10 +1738,6 @@ uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
 }
 
-bool llama_kv_cache::get_columns_by_pos() const {
-    return columns_by_pos;
-}
-
 bool llama_kv_cache::get_has_shift() const {
     bool result = false;
 
@@ -1819,12 +1801,6 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
     const uint32_t n_pad = 256;
-
-    if (columns_by_pos) {
-        const llama_pos p_max = v_cells[0].pos_get(sinfo.idxs[0].back());
-
-        return std::min(get_size(), std::max(n_pad, GGML_PAD((uint32_t) p_max + 1, n_pad)));
-    }
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -1899,7 +1875,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 }
 
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
-    if (n_stream != 1 || columns_by_pos) {
+    if (n_stream != 1) {
         return 0;
     }
 
@@ -2454,24 +2430,6 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         if (rows) {
             GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
-        }
-
-        std::vector<int32_t> cell_of_pos;
-        if (columns_by_pos) {
-            GGML_ASSERT(!rows && n_stream == 1);
-
-            cell_of_pos.resize(n_kv);
-            for (int64_t p = 0; p < n_kv; ++p) {
-                const int32_t idx = cb_cell(ubatch->seq_id[0][0], p, cb_cell_data);
-
-                // the padding goes past the sequence, where the caller may have no cell
-                const bool holds_p = idx >= 0 && (uint32_t) idx < v_cells[0].size() &&
-                    !v_cells[0].is_empty(idx) && v_cells[0].pos_get(idx) == p;
-
-                cell_of_pos[p] = holds_p ? idx : -1;
-            }
-
-            rows = cell_of_pos.data();
         }
 
         GGML_ASSERT(n_tokens%n_stream == 0);
@@ -3687,7 +3645,7 @@ llama_kv_cache_context::llama_kv_cache_context(
     n_kv = std::min(kv->get_size(), n_cells);
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
-    n_kv_rows = kv->get_n_stream() == 1 && !kv->get_columns_by_pos() ? n_kv : 0;
+    n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
 
     const uint32_t n_stream = kv->get_n_stream();
 

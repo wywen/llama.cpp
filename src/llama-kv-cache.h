@@ -172,7 +172,7 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
     bool seq_tok_set(llama_seq_id seq_id, llama_pos pos, llama_token tok) override;
 
-    bool set_cell_callback(llama_memory_cell_callback cb, void * user_data, bool columns_by_pos) override;
+    bool set_cell_callback(llama_memory_cell_callback cb, void * user_data) override;
     bool seq_set_cells(llama_seq_id seq_id, llama_pos p0, const int32_t * cells, const llama_token * tokens, size_t n) override;
 
     // whether the caller can choose the cells of this cache
@@ -209,9 +209,6 @@ public:
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
-
-    // the columns of a graph's mask are positions, see llama_memory_set_cell_callback
-    bool get_columns_by_pos() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -380,9 +377,6 @@ private:
     // chooses the cells of a ubatch in place of the search (see llama_memory_set_cell_callback)
     llama_memory_cell_callback cb_cell = nullptr;
     void * cb_cell_data = nullptr;
-
-    // the mask has a column for each position of the ubatch's sequence, not for each cell
-    bool columns_by_pos = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;

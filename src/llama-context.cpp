@@ -6058,9 +6058,8 @@ llama_pos llama_memory_seq_pos_max(
 bool llama_memory_set_cell_callback(
         llama_memory_t mem,
         llama_memory_cell_callback cb,
-        void * user_data,
-        bool columns_by_pos) {
-    return mem && mem->set_cell_callback(cb, user_data, columns_by_pos);
+        void * user_data) {
+    return mem && mem->set_cell_callback(cb, user_data);
 }
 
 bool llama_memory_seq_set_cells(
