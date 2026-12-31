@@ -425,6 +425,11 @@ llama_memory_cparams llama_cparams_memory_shape(const llama_model & model, const
         }
     }
 
+    cparams.n_rs_cells = params.n_rs_cells > 0 ? params.n_rs_cells : std::max(1u, cparams.n_seq_max);
+    if (cparams.n_rs_cells < cparams.n_seq_max) {
+        throw std::runtime_error("n_rs_cells must be >= n_seq_max");
+    }
+
     if (params.n_kv_cells > 0) {
         cparams.n_kv_cells = GGML_PAD(params.n_kv_cells, 256);
         if (cparams.n_kv_cells < cparams.n_ctx_seq) {
@@ -5575,6 +5580,7 @@ llama_context_params llama_context_default_params() {
         /*.ctx_other                   =*/ nullptr,
         /*.layer_name_base             =*/ 0,
         /*.n_kv_cells                  =*/ 0,
+        /*.n_rs_cells                  =*/ 0,
         /*.fixed_output_graph          =*/ false,
     };
 
@@ -6070,6 +6076,14 @@ bool llama_memory_seq_set_cells(
      const llama_token * tokens,
                 size_t   n) {
     return mem && mem->seq_set_cells(seq_id, p0, cells, tokens, n);
+}
+
+bool llama_memory_seq_set_state(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+              uint32_t row,
+             llama_pos pos) {
+    return mem && mem->seq_set_state(seq_id, row, pos);
 }
 
 llama_memory_swa_placement llama_memory_seq_swa_placement(

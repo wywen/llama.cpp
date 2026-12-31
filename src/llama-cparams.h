@@ -32,6 +32,9 @@ struct llama_memory_cparams {
     // the cells of each attention KV cache, see llama_context_params::n_kv_cells; 0 = n_ctx_seq
     uint32_t n_kv_cells;
 
+    // the rows of the recurrent state tensors, see llama_context_params::n_rs_cells
+    uint32_t n_rs_cells;
+
     // the context whose model weights or results this context reads, if any
     llama_context * ctx_other;
     // the memory is a view of ctx_other's memory (its cells, and its layers where shared), not one of its own

@@ -206,6 +206,10 @@ bool llama_memory_hybrid::seq_set_cells(llama_seq_id seq_id, llama_pos p0, const
     return mem_attn->seq_set_cells(seq_id, p0, cells, tokens, n);
 }
 
+bool llama_memory_hybrid::seq_set_state(llama_seq_id seq_id, uint32_t row, llama_pos pos) {
+    return mem_recr->seq_set_state(seq_id, row, pos);
+}
+
 llama_memory_cells_t llama_memory_hybrid::cells_snapshot(llama_seq_id seq_id) const {
     auto * res = new llama_memory_hybrid_cells();
 

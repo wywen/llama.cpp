@@ -567,6 +567,10 @@ extern "C" {
         // [EXPERIMENTAL]
         uint32_t n_kv_cells;
 
+        // the rows of the recurrent state tensors, one state each; at least n_seq_max, 0 = n_seq_max
+        // more rows hold states no sequence is at, for a caller that says where each is (llama_memory_seq_set_state)
+        uint32_t n_rs_cells;
+
         // DeepSeek V4.1 only: build the same nodes whichever tokens of a ubatch output, so that a caller that plans a
         // context's graphs ahead has planned every one it runs. Its graph otherwise drops the rows, and with no output
         // the layers, that no output token depends on. No other model reads this [EXPERIMENTAL]
@@ -1072,6 +1076,20 @@ extern "C" {
              const int32_t * cells,
          const llama_token * tokens,
                     size_t   n);
+
+    // States that the recurrent state of sequence seq_id, as it is after position pos, is in the given row of the
+    // memory's state tensors, where the caller put it. No data is moved or cleared: the next batch of the sequence goes on
+    // from that row, and stores the state after it there. Sequences of one batch keep their rows where those follow each
+    // other in the order the batch names the sequences first; llama moves the states of others.
+    // A position of -1 states that the sequence has no token yet: its first batch clears the row and starts in it.
+    // The attention cells are left as they are, see llama_memory_seq_set_cells.
+    // Returns false, and changes nothing, for a memory without recurrent state or with rollback (n_rs_seq > 0), for a
+    // position below -1, or when there is no such row or it holds the state of another sequence.
+    LLAMA_API bool llama_memory_seq_set_state(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                  uint32_t row,
+                 llama_pos pos);
 
     // Snapshot and restore the cell metadata of a sequence (positions, sequence membership, search cursor), not the
     // cell data, so that the same ubatches can be submitted again and placed identically, e.g. to compute different

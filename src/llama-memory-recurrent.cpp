@@ -344,6 +344,40 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
     }
 }
 
+bool llama_memory_recurrent::seq_set_state(llama_seq_id seq_id, uint32_t row, llama_pos pos) {
+    if (n_rs_seq != 0 || seq_id < 0 || (uint32_t) seq_id >= n_seq_max || row >= size || pos < -1) {
+        return false;
+    }
+
+    auto & cell = cells[row];
+    if (cell.seq_id.size() > (cell.has_seq_id(seq_id) ? 1 : 0)) {
+        return false;
+    }
+
+    // the sequence leaves the cell its state was in
+    int32_t & tail = cells[seq_id].tail;
+    if (tail >= 0 && (uint32_t) tail != row) {
+        auto & old = cells[tail];
+        old.seq_id.erase(seq_id);
+        if (old.is_empty()) {
+            old.pos = -1;
+            old.src = -1;
+            used--;
+        }
+    }
+
+    if (cell.is_empty()) {
+        used++;
+    }
+    tail = row;
+    cell.seq_id.insert(seq_id);
+    cell.pos    = pos;
+    cell.src    = pos < 0 ? -1 : (int32_t) row;
+    cell.rs_max = 0;
+
+    return true;
+}
+
 void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     uint32_t new_head = size;
 
@@ -1532,7 +1566,7 @@ const llama_ubatch & llama_memory_recurrent_context::get_ubatch() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_n_rs() const {
-    return is_full ? mem->size : mem->n;
+    return is_full ? mem->get_n_batch_cells() : mem->n;
 }
 
 uint32_t llama_memory_recurrent_context::get_head() const {
